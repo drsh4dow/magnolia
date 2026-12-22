@@ -1,0 +1,5 @@
+Package {
+    name: "magnolia"
+    version: "0.1.0"
+    entry: "magnolia.main"
+}
