@@ -19,6 +19,23 @@ You can also run `blood run -- digitize tests/artwork/bird.png --width 80mm -o b
 
 Warnings on stderr identify details that disappear on the 0.1 mm grid. Magnolia reports up to eight collapsed gap positions on each axis and gives locations for the first eight lost regions. Try a larger width if a gap closes or a region is too small to sew. Invalid jobs exit nonzero. Magnolia encodes the complete result before writing it and writes the DST thread list first. A failed thread-list write leaves the DST untouched. The two files are separate writes, so a later DST write failure can leave a new list beside an older DST.
 
+## Example: Sunbird
+
+| Original PNG | Stitch preview |
+| --- | --- |
+| <img src="examples/sunbird/sunbird.png" width="320" alt="A blue-green bird facing a red flower"> | <img src="examples/sunbird/preview.png" width="320" alt="Stitch rows and color bands on the bird and flower"> |
+
+Magnolia digitizes the full canvas at 80 mm wide, including the transparent margins. It warns about details too small to sew at this size and omits them. The preview shows stitches decoded from the PES file, not a physical sew-out.
+
+Download the [original PNG](examples/sunbird/sunbird.png), [PES](examples/sunbird/sunbird.pes), [DST](examples/sunbird/sunbird.dst), or [DST thread list](examples/sunbird/sunbird.dst.threads.txt).
+
+To reproduce both embroidery files and the thread list, run these commands from the repository root:
+
+```sh
+./magnolia digitize examples/sunbird/sunbird.png --width 80mm -o sunbird.pes
+./magnolia digitize examples/sunbird/sunbird.png --width 80mm -o sunbird.dst
+```
+
 ## How the artwork becomes stitches
 
 [PNG decoding](docs/png.md), tracing, planning, and both writers use Blood and its standard library. The program needs no external converter, foreign binding, network connection, or embroidery machine.
