@@ -1,0 +1,77 @@
+namespace magnolia
+
+// Count runs at most 1 mm thick on an 80 mm canvas. Count bare fabric only
+// between marks. Scanning both ways also catches thin rings and bent strokes.
+priv fn narrow_runs(d: Design, columns: bool) -> u64 {
+    let lines = if columns { d.width } else { d.height }
+    let length = if columns { d.height } else { d.width }
+    let step = if columns { d.width } else { 1u64 }
+    let longest = std.num.max(lines, length)
+    let count = 0u64
+    for line in 0..lines {
+        let base = if columns { line } else { line * d.width }
+        let end = 0u64
+        while end < length {
+            let start = end
+            let label = d.labels[base + start * step]
+            end += 1
+            while end < length && d.labels[base + end * step] == label { end += 1 }
+            if (end - start) * 80 <= longest && (label != 0 || (start > 0 && end < length)) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Suggested canvas width for a traced design, including its margins.
+pub fn automatic_width_mm(design: Design) -> f64 fails { Error } {
+    let limits = DecodeLimits {}
+    if design.width == 0 || design.height == 0 || design.width > limits.axis || design.height > limits.axis ||
+       design.width * design.height > limits.pixels || design.labels.len() != design.width * design.height {
+        fail Error { message: "invalid design dimensions or labels for automatic sizing" }
+    }
+    let longest = std.num.max(design.width, design.height)
+    let detail = narrow_runs(design, false) + narrow_runs(design, true)
+    // One canvas length of thin strokes adds 40 mm. Limit dense artwork
+    // to 140 mm on the long side to keep fill and travel costs bounded.
+    let side = 80 + std.num.min(60u64, detail * 40 / longest)
+    // Aim for at least 0.3 mm on the short side so a stitch fits. At
+    // extreme ratios use all 200 mm and let plan diagnose unsewable art.
+    let shortest = std.num.min(design.width, design.height)
+    let target = std.num.max(side * 1000, (300 * longest + shortest - 1) / shortest)
+    let microns = std.num.min(200000u64, target) * design.width / longest
+    microns.to_f64() / 1000.0
+}
+
+priv fn scale_sample(width: u64, height: u64, thickness: u64) -> Design fails { Error } {
+    let pixels = Vec.with_capacity<u8>(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(if x < thickness || y < thickness { 255 } else { 0 })
+        }
+    }
+    trace(Raster { width, height, pixels })?
+}
+
+test "thin marks increase automatic size even with the same bounding box" {
+    let broad = automatic_width_mm(scale_sample(400, 200, 40)?)?
+    let thin = automatic_width_mm(scale_sample(400, 200, 1)?)?
+    assert thin > broad && thin <= 200.0
+    let portrait = automatic_width_mm(scale_sample(200, 400, 1)?)?
+    assert portrait * 2.0 == thin
+    assert automatic_width_mm(scale_sample(800, 400, 2)?)? == thin
+}
+
+test "automatic sizing fits both grid limits on very long canvases" {
+    for width in [1u64, 4000] {
+        let d = scale_sample(width, 4000 / width, 1)?
+        let mm = automatic_width_mm(d)?
+        let height_mm = mm * d.height.to_f64() / d.width.to_f64()
+        assert mm >= 0.05 && mm <= 200.0
+        assert height_mm >= 0.05 && height_mm <= 200.0
+    }
+}

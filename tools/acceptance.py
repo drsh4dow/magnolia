@@ -274,7 +274,8 @@ def visual(subject, pixels):
 
 
 def invoke(binary, src, width, path, error=None):
-    cmd = [binary, "digitize", src, "--width", f"{width}mm", "-o", path]
+    size = [] if width is None else ["--width", f"{width}mm"]
+    cmd = [binary, "digitize", src, *size, "-o", path]
     job = subprocess.run(
         cmd, check=False, capture_output=True, text=True, env={**os.environ, "PATH": ""}
     )
@@ -473,6 +474,31 @@ def samples(run, folder):
     )
 
 
+def automatic_size(binary, folder):
+    source = folder / "portrait.png"
+    widths = []
+    for thickness in (30, 2):
+        image = Image.new("RGBA", (123, 320))
+        image.paste("black", (16, 20, 16 + thickness, 300))
+        image.save(source)
+        sizes = set()
+        for fmt in ("pes", "dst"):
+            auto = folder / f"auto.{fmt}"
+            message = invoke(binary, source, None, auto)
+            match = re.search(r"--width (\d+(?:\.\d+)?)mm", message)
+            assert match, message
+            sizes.add(float(match[1]))
+            fixed = folder / f"fixed.{fmt}"
+            invoke(binary, source, match[1], fixed)
+            assert auto.read_bytes() == fixed.read_bytes()
+            if fmt == "dst":
+                assert sidecar(auto).read_bytes() == sidecar(fixed).read_bytes()
+        assert len(sizes) == 1
+        widths.append(sizes.pop())
+    assert 0 < widths[0] < widths[1] <= 200 * 123 / 320, widths
+    print("Automatic width fits the portrait, increases for fine detail and replays exactly")
+
+
 def invalid(binary, folder):
     good = ART / "flower.png"
     data = good.read_bytes()
@@ -560,6 +586,7 @@ def main():
         subprocess.run([probe, ART / "flower.png", "edit", str(x), str(y)], check=True)
         print("The edited petal has horizontal fill at 40 and 80 mm")
         samples(run, folder)
+        automatic_size(binary, folder)
         invalid(binary, folder)
 
 
