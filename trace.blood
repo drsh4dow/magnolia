@@ -20,13 +20,14 @@ priv fn trace_blend(channel: u8, alpha: u32, matte: u32) -> u32 {
 
 priv fn trace_perimeter(width: u64, height: u64) -> Vec<u64> {
     let edge: Vec<u64> = []
-    for x in 0..width {
-        edge.push(x)
-        if height > 1 { edge.push((height - 1) * width + x) }
+    // Walk in order so a smooth gradient cannot look like alternating shades.
+    for x in 0..width { edge.push(x) }
+    for y in 1..height - 1 { edge.push(y * width + width - 1) }
+    if height > 1 {
+        for x in 0..width { edge.push(height * width - 1 - x) }
     }
-    for y in 1..height - 1 {
-        edge.push(y * width)
-        if width > 1 { edge.push(y * width + width - 1) }
+    if width > 1 {
+        for y in 1..height - 1 { edge.push((height - 1 - y) * width) }
     }
     edge
 }
@@ -67,11 +68,10 @@ priv fn trace_close(a: u32, b: u32, limit: u32) -> bool {
 }
 
 @derive(Copy)
-priv struct TraceRange { color: u32, tolerance: u32 }
+priv struct TraceRange { color: u32, tolerance: u32, shade: Option<u32> = .None }
 
 // Median channels resist a subject that touches a small part of the edge.
-priv fn trace_matte(samples: [u32], edge: [u64], uniform: Option<u32>) -> Option<TraceRange> {
-    if uniform is .Some(color) { return .Some(TraceRange { color, tolerance: 0 }) }
+priv fn trace_median(samples: [u32], edge: [u64]) -> u32 {
     let color = 0u32
     let scale = 65536u32
     for channel in 0..3 {
@@ -87,6 +87,18 @@ priv fn trace_matte(samples: [u32], edge: [u64], uniform: Option<u32>) -> Option
         }
         scale = scale / 256
     }
+    color
+}
+
+priv fn trace_matches(target: TraceRange, sample: u32) -> bool {
+    if target.color == sample || trace_close(target.color, sample, target.tolerance) { return true }
+    if target.shade is .Some(shade) { return trace_close(shade, sample, target.tolerance) }
+    false
+}
+
+priv fn trace_matte(samples: [u32], edge: [u64], uniform: Option<u32>) -> Option<TraceRange> {
+    if uniform is .Some(color) { return .Some(TraceRange { color, tolerance: 0 }) }
+    let color = trace_median(samples, edge)
     let near = 0u64
     let broad = 0u64
     let exact = 0u64
@@ -95,21 +107,49 @@ priv fn trace_matte(samples: [u32], edge: [u64], uniform: Option<u32>) -> Option
         if trace_close(samples[p], color, 12) { near += 1 }
         if trace_close(samples[p], color, 24) { broad += 1 }
     }
-    // A second flat field reaching the canvas edge can be a stripe or panel.
-    if exact == broad && exact * 20 <= edge.len() * 19 { return .None }
-    if near * 100 >= edge.len() * 85 { return .Some(TraceRange { color, tolerance: 12 }) }
-    if broad == edge.len() { return .Some(TraceRange { color, tolerance: 24 }) }
-    // A portrait can interrupt one side of a pale backdrop.
-    if broad * 4 >= edge.len() * 3 && trace_close(color, 0xffffff, 32) {
-        return .Some(TraceRange { color, tolerance: 32 })
+    // A second flat field may be a stripe or panel. Require repeats in that case.
+    let flat_panels = exact == broad && exact * 20 <= edge.len() * 19
+    if !flat_panels {
+        if near * 100 >= edge.len() * 85 { return .Some(TraceRange { color, tolerance: 12 }) }
+        if broad == edge.len() { return .Some(TraceRange { color, tolerance: 24 }) }
+        // A portrait can interrupt one side of a pale backdrop.
+        if broad * 4 >= edge.len() * 3 && trace_close(color, 0xffffff, 32) {
+            return .Some(TraceRange { color, tolerance: 32 })
+        }
     }
-    .None
+    // Require a majority base and a second shade on at least a tenth of the
+    // perimeter. Count returns across the full gap so noise cannot mimic repeats.
+    if near * 2 <= edge.len() || broad * 10 > edge.len() * 9 { return .None }
+    let far: Vec<u64> = []
+    let repeats = 0u64
+    let ready = false
+    let start = 0u64
+    while !trace_close(samples[edge[start]], color, 12) { start += 1 }
+    for i in 0..edge.len() {
+        let p = edge[(start + i) % edge.len()]
+        if trace_close(samples[p], color, 12) { ready = true }
+        if !trace_close(samples[p], color, 24) {
+            if !trace_close(samples[p], color, 48) { return .None }
+            far.push(p)
+            if ready { repeats += 1 }
+            ready = false
+        }
+    }
+    if repeats < 6 { return .None }
+    // Use only as much tolerance as the two shades need on the actual edge.
+    let target = TraceRange { color, tolerance: 0, shade: .Some(trace_median(samples, far)) }
+    for p in edge {
+        while !trace_matches(target, samples[p]) {
+            if target.tolerance == 20 { return .None }
+            target.tolerance += 1
+        }
+    }
+    .Some(target)
 }
 
 priv fn trace_visit(mut design: Design, mut queue: Vec<u64>, label: u32, target: TraceRange, index: u64) {
     if design.labels[index] != TRACE_PENDING { return }
-    let sample = design.samples[index]
-    if target.color == sample || trace_close(target.color, sample, target.tolerance) {
+    if trace_matches(target, design.samples[index]) {
         design.labels[index] = label
         queue.push(index)
     }
@@ -126,6 +166,14 @@ priv fn trace_neighbors(mut design: Design, mut queue: Vec<u64>, label: u32, tar
 
 // A lone speck on a noisy fill is weak evidence of a separate subject.
 priv fn trace_subject(design: Design, target: TraceRange) -> bool {
+    if target.shade is .Some(shade) {
+        // A patterned fill needs a substantial subject distinct from both tones.
+        let strong = 0u64
+        for sample in design.samples {
+            if !trace_close(sample, target.color, 48) && !trace_close(sample, shade, 48) { strong += 1 }
+        }
+        return strong * 20 >= design.samples.len()
+    }
     let contrast = std.num.max(24, target.tolerance * 2)
     for p in 0..design.samples.len() {
         if trace_close(design.samples[p], target.color, contrast) { continue }
@@ -152,7 +200,9 @@ priv fn trace_background(mut design: Design, edge: [u64], uniform: Option<u32>) 
         }
         // A narrow, nonuniform frame may be an intentional part of the art.
         let count = design.labels.len()
-        if queue.len() < count && (uniform.is_some() || queue.len() * 5 >= count) && trace_subject(design, target) {
+        let enough = if target.shade.is_some() { queue.len() * 2 > count }
+                     else { uniform.is_some() || queue.len() * 5 >= count }
+        if queue.len() < count && enough && trace_subject(design, target) {
             for p in queue { design.samples[p] = 0 }
             return true
         }
@@ -591,6 +641,58 @@ test "a portrait can interrupt a pale backdrop along the bottom edge" {
     let d = trace(Raster { width: 24, height: 24, pixels })?
     assert d.regions.len() == 1 && d.regions[0].area == 16 * 15
     assert d.labels[0] == 0 && d.labels[23] == 0 && d.labels[23 * 24 + 12] != 0
+}
+
+test "a repeating two-tone exterior clears without crossing a multicolor subject" {
+    let pixels: Vec<u8> = []
+    for y in 0..40 {
+        for x in 0..40 {
+            let inside = x >= 10 && x < 30 && y >= 10 && y < 30
+            let dot = x == 20 && y == 20
+            if !inside || dot || x == 29 {
+                let c = if inside && x == 29 { 112u8 } else if x % 6 < 2 || dot { 136u8 } else { 100u8 }
+                pixels.push(c)
+                pixels.push(c)
+                pixels.push(c)
+            } else {
+                pixels.push(if x == 10 { 100 } else { 220 })
+                pixels.push(if x == 10 { 136 } else { (y * 3).to_u8() })
+                pixels.push(100)
+            }
+            pixels.push(255)
+        }
+    }
+    let d = trace(Raster { width: 40, height: 40, pixels })?
+    assert d.warnings.is_empty()
+    for p in 0..1600 {
+        let inside = p % 40 >= 10 && p % 40 < 30 && p / 40 >= 10 && p / 40 < 30
+        assert (d.labels[p] != 0) == inside
+    }
+    assert d.samples[820] == 0x888888 && d.samples[810] == 0x648864
+    assert d.samples[411] == 0xdc1e64 && d.samples[1171] == 0xdc5764
+}
+
+test "ambiguous patterns and gradients keep the full painted canvas" {
+    for kind in ["gradient", "frame", "accent", "logo", "specks"] {
+        let inset = if kind == "frame" { 2u64 } else if kind == "accent" { 19u64 } else { 10u64 }
+        let pixels: Vec<u8> = []
+        for y in 0..40 {
+            for x in 0..40 {
+                let inside = x >= inset && x < 40 - inset && y >= inset && y < 40 - inset
+                let c = if inside || (kind == "logo" && x == 22) { 220u8 }
+                        else if kind == "gradient" { (60 + std.num.max(x, 20) * 2).to_u8() }
+                        else if x % 6 >= 2 { 100u8 }
+                        else if kind == "specks" && y > 0 { 116u8 } else { 136u8 }
+                pixels.push(c)
+                pixels.push(c)
+                pixels.push(c)
+                pixels.push(255)
+            }
+        }
+        let d = trace(Raster { width: 40, height: 40, pixels })?
+        assert d.warnings.len() == 1
+        for label in d.labels { assert label != 0 }
+    }
 }
 
 test "a sparse accent on a textured fill does not turn the fill into bare fabric" {

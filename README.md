@@ -44,7 +44,7 @@ To reproduce both embroidery files and the thread list, run these commands from 
 
 Transparent pixels stay bare. Magnolia also clears near-transparent haze connected to the border when the artwork has stronger marks. It blends other partial coverage over a uniform opaque border color, or white if the border varies.
 
-On opaque artwork, Magnolia looks for a consistent border color, even when the edges contain some noise. It removes only matching areas connected to the border, so enclosed highlights survive. It keeps ambiguous backgrounds and warns you. For precise control, make the unwanted background transparent before conversion.
+On opaque artwork, Magnolia looks for a consistent border color, even when the edges contain some noise. It can also clear a repeating two-tone background when it covers most of the canvas and the subject stands out against both shades. Magnolia removes only matching areas connected to the border, so enclosed highlights survive. It keeps ambiguous backgrounds and warns you. For precise control, make the unwanted background transparent before conversion.
 
 Tracing groups neighboring pixels by color. On noisy images, it smooths local variations while keeping sharp edges separate. The planner simplifies stepped outlines and chooses running stitches, satin crossings, fill rows, or up to six tonal bands per region. Wide fills sew alternate rows before returning for the rows between them. This avoids closely spaced needle holes at every turn.
 
