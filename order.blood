@@ -81,7 +81,7 @@ priv struct PathColorGroup {
 
 // On busy artwork, consolidate similar threads for small accents. Keep
 // broad tonal bands and direction edits distinct until the format limit.
-priv fn path_palette(mut layers: Vec<AutoLayer>, design: Design, mut warnings: Vec<str>) {
+fn path_palette(mut layers: Vec<AutoLayer>, design: Design, mut warnings: Vec<str>) {
     let palette: Vec<u32> = []
     let chosen = Map.new<u32, u32>()
     let coverage = Map.new<u32, u64>()
@@ -112,9 +112,8 @@ priv fn path_palette(mut layers: Vec<AutoLayer>, design: Design, mut warnings: V
     warnings.push("combined ${chosen.len()} colors into ${palette.len()} threads using nearest RGB matches")
 }
 
-priv fn path_order_layers(mut layers: Vec<AutoLayer>, design: Design, mut warnings: Vec<str>) {
+fn path_order_layers(mut layers: Vec<AutoLayer>, design: Design) {
     if layers.len() <= 1 { return }
-    path_palette(mut layers, design, mut warnings)
     let groups: Vec<PathColorGroup> = []
     let group_of = Map.new<u32, u64>()
     for i in 0..layers.len() {
