@@ -6,6 +6,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -390,6 +391,44 @@ def check_ring(stream, preview, mm):
     return measured
 
 
+def shaded_ring(run, folder):
+    image = Image.new("RGBA", (160, 120))
+    for y in range(10, 110):
+        for x in range(10, 120):
+            if 14**2 <= (x - 65) ** 2 + (y - 60) ** 2 <= 49**2:
+                level = 70 + x + (x * 37 + y * 43) % 9
+                image.putpixel((x, y), (level, level, level, 255))
+    image.paste("#116699", (132, 20, 140, 100))
+    path = folder / "shaded-ring.png"
+    image.save(path)
+    (_, events), preview, _ = run(path, 80)
+    mask = np.asarray(image.resize((1600, 1200), Image.Resampling.NEAREST))[:, :, 3] > 0
+    assert (preview[mask] != BARE).mean() > 0.5
+    assert np.all(preview[520:680, 570:730] == BARE)
+    assert np.all(preview[:, 1160:1310] == BARE)
+    assert dominant(preview[:, 1320:1400]) == 0x116699
+    levels = [dominant(preview[320:430, x : x + 80]) & 255 for x in (350, 610, 870)]
+    assert levels[0] < levels[1] < levels[2], levels
+
+    x = y = short = changes = 0
+    travel = 0.0
+    for i, (kind, *args) in enumerate(events):
+        if kind == "C":
+            changes += 1
+        if kind in ("J", "S"):
+            length = math.dist((x, y), args) / 10
+            if kind == "J":
+                assert not i or events[i - 1] == ("T",), "untrimmed travel"
+                travel += length
+            else:
+                assert length > 0
+                short += length < 0.5
+            x, y = args
+    trims = events.count(("T",))
+    print(f"Shaded ring: {trims} trims, {travel:.1f} mm travel, {short} short stitches")
+    assert trims < 190 and travel < 1500 and short < 1300 and changes <= 12
+
+
 def samples(run, folder):
     def image(name, source, mm):
         path = folder / f"{name}.png"
@@ -593,6 +632,7 @@ def main():
         subprocess.run([probe, ART / "flower.png", "edit", str(x), str(y)], check=True)
         print("The edited petal has horizontal fill at 40 and 80 mm")
         samples(run, folder)
+        shaded_ring(run, folder)
         automatic_size(binary, folder)
         invalid(binary, folder)
 
