@@ -1,0 +1,503 @@
+namespace magnolia
+
+@derive(Copy)
+struct PathTrackConfig {
+    vertical: bool
+    satin: bool
+    tonal: bool
+    allow_long_route: bool
+    pitch: i64
+}
+
+// Overlap neighboring tones by one step, never across a region boundary.
+priv fn path_tip(c: AutoCloth, b: AutoBand, p: Point, vertical: bool, right: bool) -> Point {
+    let heading = if vertical { 1u64 } else { 0u64 }
+    if !right { heading = heading + 2 }
+    let tip = auto_step(p, heading)
+    if c.at(tip) / AUTO_SHADES == b.owner / AUTO_SHADES { tip } else { p }
+}
+
+// Diagonal-aware track chaining: links overlapping spans first, then chains
+// closely offset spans on diagonal stripes when the interior segment between
+// them stays strictly inside the band. Breaks tracks at large (> 3.0 mm)
+// sudden horizontal ledges (e.g. around holes) so the track scheduler can
+// choose optimal entry sides and hug boundaries without double crossings.
+fn path_tracks(c: AutoCloth, b: AutoBand, cfg: PathTrackConfig) -> Vec<Vec<AutoSpan>> fails { Error } {
+    let vertical = cfg.vertical
+    let pitch = cfg.pitch
+    let tonal = cfg.tonal
+    let tracks: Vec<Vec<AutoSpan>> = []
+    let previous: Vec<AutoSpan> = []
+    let prev_used: Vec<bool> = []
+    let current: Vec<AutoSpan> = []
+    let first = if vertical { b.min.y } else { b.min.x }
+    let last = if vertical { b.max.y } else { b.max.x }
+    let row = if vertical { b.min.x } else { b.min.y }
+    let end = if vertical { b.max.x } else { b.max.y }
+    if cfg.satin && end - row >= 2 { row = row + 1 }
+    let total = 0u64
+    let diag_reach = pitch + 4
+    while row <= end {
+        let x = first
+        let row_spans: Vec<AutoSpan> = []
+        while x <= last {
+            if c.at(auto_point(vertical, row, x)) != b.owner { x = x + 1; continue }
+            let left = x
+            while x < last && c.at(auto_point(vertical, row, x + 1)) == b.owner { x = x + 1 }
+            row_spans.push(AutoSpan { row, left, right: x, track: 0 })
+            total = total + 1
+            if total > 200000 { fail Error { message: "too many disconnected stitch spans; simplify the artwork" } }
+            x = x + 1
+        }
+        prev_used.clear()
+        for _ in 0..previous.len() { prev_used.push(false) }
+        let first_candidate = 0u64
+        for span in mut row_spans {
+            let best_p = previous.len()
+            let best_score = 1000000000i64
+            let mid = span.left + span.right
+            while first_candidate < previous.len() && previous[first_candidate].right + diag_reach < span.left {
+                first_candidate += 1
+            }
+            for pi in first_candidate..previous.len() {
+                if previous[pi].left > span.right + diag_reach { break }
+                if prev_used[pi] { continue }
+                let ps = previous[pi]
+                if ps.left <= span.right && ps.right >= span.left {
+                    if (span.left - ps.left).abs() > 30 || (span.right - ps.right).abs() > 30 {
+                        continue
+                    }
+                    let score = (ps.left + ps.right - mid).abs()
+                    if score < best_score {
+                        best_score = score
+                        best_p = pi
+                    }
+                } else {
+                    let gap = if ps.right < span.left { span.left - ps.right } else { ps.left - span.right }
+                    if gap <= diag_reach {
+                        let p_prev = auto_point(vertical, ps.row, if ps.right < span.left { ps.right } else { ps.left })
+                        let p_cur = auto_point(vertical, span.row, if ps.right < span.left { span.left } else { span.right })
+                        if path_segment_inside(c, b.owner, tonal, p_prev, p_cur) {
+                            let score = 100000 + gap
+                            if score < best_score {
+                                best_score = score
+                                best_p = pi
+                            }
+                        }
+                    }
+                }
+            }
+            let track = tracks.len()
+            if best_p < previous.len() {
+                track = previous[best_p].track
+                prev_used[best_p] = true
+            } else {
+                tracks.push([])
+            }
+            span.track = track
+            tracks[track].push(span)
+            current.push(span)
+        }
+        std.mem.swap(mut previous, mut current)
+        current.clear()
+        row = row + pitch
+    }
+    tracks
+}
+
+priv fn path_span_endpoints(c: AutoCloth, b: AutoBand, span: AutoSpan, vertical: bool, right: bool) -> (Point, Point) {
+    let start = auto_point(vertical, span.row, if right { span.left } else { span.right })
+    let end = auto_point(vertical, span.row, if right { span.right } else { span.left })
+    let a = path_tip(c, b, start, vertical, !right)
+    let z = path_tip(c, b, end, vertical, right)
+    (a, z)
+}
+
+// Find an axial bridge point strictly inside `owner` along the fill direction
+// from `from` to the opposite boundary (connects an inner hole rim to an outer
+// perimeter rim parallel to the fill rows, so travel stays invisible).
+priv fn path_axial_bridge(c: AutoCloth, owner: u32, same_owner: bool, vertical: bool, from: Point, toward: Point) -> Option<Point> {
+    let dir = if vertical {
+        if toward.y >= from.y { 1i64 } else { -1i64 }
+    } else {
+        if toward.x >= from.x { 1i64 } else { -1i64 }
+    }
+    for pass in 0..2 {
+        let step = if pass == 0 { dir } else { -dir }
+        let x = from.x
+        let y = from.y
+        let moved = 0i64
+        loop {
+            let nx = if vertical { x } else { x + step }
+            let ny = if vertical { y + step } else { y }
+            let np = Point { x: nx, y: ny }
+            if !path_ok(c, owner, same_owner, np) { break }
+            x = nx
+            y = ny
+            moved = moved + 1
+            if moved > 120 { break }
+        }
+        if moved >= 3 && moved <= 120 {
+            return .Some(Point { x, y })
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct PathLink {
+    vertical: bool = false
+    tonal: bool = false
+    within_track: bool = false
+}
+
+priv fn path_connect_or_start(
+    mut n: AutoNeedle, mut router: PathRouter, c: AutoCloth, b: AutoBand,
+    target: Point, thread: u32, link: PathLink,
+) fails { Error } {
+    if n.plan.events.is_empty() || n.thread != thread {
+        n.start(target, thread)?
+        return
+    }
+    if n.at == target { return }
+    let PathLink { vertical, tonal, within_track } = link
+    let mdist = path_mdist(n.at, target)
+    let max_len = if tonal { 80i64 } else if within_track { 220i64 } else { 280i64 }
+    if within_track && mdist <= 60 && path_segment_inside(c, b.owner, false, n.at, target) {
+        n.run(target)?
+        return
+    }
+    // Keep long joins at the rim instead of sewing visible diagonals through a fill.
+    let edge_only = mdist > 10 && (!within_track || mdist > 30)
+    let corridor: PathCorridor = if edge_only {
+        if tonal { .ToneRim } else { .Rim }
+    } else if tonal { .Tone } else { .Interior }
+    if router.route(c, b.owner, n.at, target, corridor, max_len) is .Some(waypoints) {
+        for p in waypoints { n.run(p)? }
+        return
+    }
+    // Bridge separate rims along a fill row, then follow the other rim.
+    if edge_only && !tonal && mdist <= max_len &&
+        path_axial_bridge(c, b.owner, false, vertical, n.at, target) is .Some(bridge) {
+        let left = max_len - path_mdist(n.at, bridge)
+        if left > 0 && router.route(c, b.owner, bridge, target, .Rim, left) is .Some(waypoints) {
+            n.run(bridge)?
+            for p in waypoints { n.run(p)? }
+            return
+        }
+    }
+    let seam = if within_track { 60i64 } else { 10i64 }
+    if tonal && mdist <= seam && router.route(c, b.owner, n.at, target, .Seam, seam + 12) is .Some(waypoints) {
+        for p in waypoints { n.run(p)? }
+        return
+    }
+    n.start(target, thread)?
+}
+
+// A direction edit permits axial turns only, even around a curved edge.
+priv fn path_fixed_turn(mut n: AutoNeedle, c: AutoCloth, owner: u32, target: Point, thread: u32) fails { Error } {
+    let p = n.at
+    if path_mdist(p, target) <= 60 {
+        for corner in [Point { x: p.x, y: target.y }, Point { x: target.x, y: p.y }] {
+            if path_segment_inside(c, owner, true, p, corner) && path_segment_inside(c, owner, true, corner, target) {
+                n.run(corner)?
+                n.run(target)?
+                return
+            }
+        }
+    }
+    n.start(target, thread)?
+}
+
+// Sew a contiguous fill sub-track using interleaved multi-pass rows on wide fills
+// (average width >= 1.5 mm) so row-to-row boundary turns are >= 0.6 mm instead of
+// 0.2-0.4 mm micro-penetrations, while narrow strips stay single-pass to avoid
+// extra edge travel.
+priv fn path_sew_fill_run(
+    mut n: AutoNeedle,
+    mut router: PathRouter,
+    c: AutoCloth,
+    b: AutoBand,
+    spans: [AutoSpan],
+    cfg: PathTrackConfig,
+    thread: u32,
+    start_right: bool,
+) fails { Error } {
+    let PathTrackConfig { vertical, pitch, tonal, allow_long_route, .. } = cfg
+    let m = spans.len()
+    if m == 0 { return }
+    let width_sum = 0i64
+    for s in spans { width_sum = width_sum + (s.right - s.left) }
+    let wide = width_sum >= 15 * m.to_i64()
+    let stride = if !wide || pitch >= 5 { 1u64 } else if pitch >= 3 { 2u64 } else { 3u64 }
+    let order: Vec<u64> = []
+    if stride == 1 || m < stride + 2 {
+        for i in 0..m { order.push(i) }
+    } else {
+        for pass in 0..stride {
+            let last = (m - 1 - pass) / stride
+            for i in 0..=last {
+                let offset = if pass % 2 == 1 { last - i } else { i }
+                order.push(pass + offset * stride)
+            }
+        }
+    }
+    let right = start_right
+    for step in 0..order.len() {
+        let span = spans[order[step]]
+        let (a0, z0) = path_span_endpoints(c, b, span, vertical, right)
+        let a = a0
+        let z = z0
+        // At a pass turnaround (or after a jump), pick the nearer side of the
+        // next row to avoid crossing back over the width of the shape.
+        if step > 0 && !n.plan.events.is_empty() && n.thread == thread {
+            let (a_alt, z_alt) = path_span_endpoints(c, b, span, vertical, !right)
+            let d_cur = path_dist2(n.at, a)
+            let d_alt = path_dist2(n.at, a_alt)
+            if d_alt < d_cur {
+                a = a_alt
+                z = z_alt
+                right = !right
+            }
+        }
+        if a == z {
+            z = path_tip(c, b, a, !vertical, true)
+            if a == z { z = path_tip(c, b, a, !vertical, false) }
+        }
+        if a == z { continue }
+        if allow_long_route {
+            let link = PathLink { tonal, vertical, within_track: step > 0 }
+            path_connect_or_start(mut n, mut router, c, b, a, thread, link)?
+        } else if step > 0 {
+            path_fixed_turn(mut n, c, b.owner, a, thread)?
+        } else { n.start(a, thread)? }
+        n.run(z)?
+        right = !right
+    }
+}
+
+priv fn path_sew_satin_run(
+    mut n: AutoNeedle,
+    mut router: PathRouter,
+    c: AutoCloth,
+    b: AutoBand,
+    spans: [AutoSpan],
+    vertical: bool,
+    thread: u32,
+    start_right: bool,
+) fails { Error } {
+    let right = start_right
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let (a, z0) = path_span_endpoints(c, b, span, vertical, right)
+        let z = z0
+        if i != 0 && !n.plan.events.is_empty() && n.thread == thread &&
+            path_dist2(n.at, z) <= 3600 && path_segment_inside(c, b.owner, false, n.at, z) {
+            if n.at != z { n.sew(z)? }
+            right = !right
+            continue
+        }
+        if a == z {
+            z = path_tip(c, b, a, !vertical, true)
+            if a == z { z = path_tip(c, b, a, !vertical, false) }
+        }
+        if a == z {
+            right = !right
+            continue
+        }
+        let link = PathLink { vertical, within_track: i > 0 }
+        path_connect_or_start(mut n, mut router, c, b, a, thread, link)?
+        if n.at != z { n.sew(z)? }
+        right = !right
+    }
+}
+
+priv fn path_sew_track_oriented(
+    mut n: AutoNeedle,
+    mut router: PathRouter,
+    c: AutoCloth,
+    b: AutoBand,
+    raw_spans: [AutoSpan],
+    cfg: PathTrackConfig,
+    thread: u32,
+    rev: bool,
+    start_right: bool,
+) fails { Error } {
+    let spans = raw_spans.to_vec()
+    if rev { spans.reverse() }
+    let is_zig = Vec.filled<bool>(spans.len(), false)
+    if cfg.satin {
+        let k = 0u64
+        while k < spans.len() {
+            if spans[k].right - spans[k].left <= 45 {
+                let end_k = k + 1
+                while end_k < spans.len() && spans[end_k].right - spans[end_k].left <= 45 {
+                    end_k = end_k + 1
+                }
+                // Treat narrow spans as satin if they form a real column (>= 4 rows
+                // or the entire track), not a 1-3 row tapered cap on a wide fill.
+                if end_k - k >= 4 || (k == 0 && end_k == spans.len()) {
+                    for u in k..end_k { is_zig[u] = true }
+                }
+                k = end_k
+            } else {
+                k = k + 1
+            }
+        }
+    }
+    let i = 0u64
+    let right = start_right
+    while i < spans.len() {
+        let zig = is_zig[i]
+        let j = i + 1
+        while j < spans.len() && is_zig[j] == zig {
+            if !zig {
+                let prev = spans[j - 1]
+                let cur = spans[j]
+                if (cur.left - prev.left).abs() > 30 || (cur.right - prev.right).abs() > 30 {
+                    break
+                }
+            }
+            j = j + 1
+        }
+        if zig {
+            path_sew_satin_run(mut n, mut router, c, b, spans[i..j], cfg.vertical, thread, right)?
+        } else {
+            path_sew_fill_run(mut n, mut router, c, b, spans[i..j], cfg, thread, right)?
+        }
+        if (j - i) % 2 == 1 { right = !right }
+        i = j
+    }
+}
+
+priv fn path_track_best_entry(
+    c: AutoCloth,
+    b: AutoBand,
+    spans: [AutoSpan],
+    vertical: bool,
+    from: Point,
+) -> (i64, bool, bool, Point) {
+    let first_span = spans[0]
+    let last_span = spans[spans.len() - 1]
+    let (fl, _) = path_span_endpoints(c, b, first_span, vertical, true)
+    let (fr, _) = path_span_endpoints(c, b, first_span, vertical, false)
+    let (ll, _) = path_span_endpoints(c, b, last_span, vertical, true)
+    let (lr, _) = path_span_endpoints(c, b, last_span, vertical, false)
+    let best_d = path_dist2(from, fl)
+    let best_rev = false
+    let best_right = true
+    let best_pt = fl
+    let d_fr = path_dist2(from, fr)
+    if d_fr < best_d { best_d = d_fr; best_rev = false; best_right = false; best_pt = fr }
+    let d_ll = path_dist2(from, ll)
+    if d_ll < best_d { best_d = d_ll; best_rev = true; best_right = true; best_pt = ll }
+    let d_lr = path_dist2(from, lr)
+    if d_lr < best_d { best_d = d_lr; best_rev = true; best_right = false; best_pt = lr }
+    (best_d, best_rev, best_right, best_pt)
+}
+
+// Sew all tracks of a band using bounded nearest-neighbor track selection and
+// 4-way orientation choice, routing continuously inside the region when safe.
+fn path_sew_tracks(
+    mut n: AutoNeedle,
+    mut router: PathRouter,
+    c: AutoCloth,
+    b: AutoBand,
+    tracks: [Vec<AutoSpan>],
+    cfg: PathTrackConfig,
+    thread: u32,
+) fails { Error } {
+    let vertical = cfg.vertical
+    let tonal = cfg.tonal
+    let count = tracks.len()
+    if count == 0 { return }
+    let order = [i for i in 0..count]
+    if count > PATH_EXACT {
+        order.sort_by { a, z =>
+            let l = tracks[a][0]
+            let r = tracks[z][0]
+            path_strip(auto_point(vertical, l.row, l.left), auto_point(vertical, r.row, r.left))
+        }
+    }
+    let window = path_window(count)
+    for at in 0..count {
+        let pick = at
+        let best_d = 9223372036854775807i64
+        let rev = false
+        let right = true
+        let direct = false
+        if !n.plan.events.is_empty() {
+            for i in at..std.num.min(count, at + window) {
+                let (d, back, forward, pt) = path_track_best_entry(c, b, tracks[order[i]], vertical, n.at)
+                let near = cfg.allow_long_route && n.thread == thread && d <= 22500 &&
+                    path_segment_inside(c, b.owner, tonal, n.at, pt)
+                if (near && !direct) || (near == direct && d < best_d) {
+                    pick = i
+                    best_d = d
+                    rev = back
+                    right = forward
+                    direct = near
+                }
+            }
+        }
+        std.slice.rotate(mut order, at, pick, pick + 1)
+        path_sew_track_oriented(mut n, mut router, c, b, tracks[order[at]], cfg, thread, rev, right)?
+    }
+}
+
+fn path_nearest_track_entry(c: AutoCloth, b: AutoBand, tracks: [Vec<AutoSpan>], vertical: bool, anchor: Point) -> Option<Point> {
+    if tracks.is_empty() { return .None }
+    let best_d = 9223372036854775807i64
+    let best_pt = anchor
+    for t in 0..tracks.len() {
+        let (d, _, _, pt) = path_track_best_entry(c, b, tracks[t], vertical, anchor)
+        if d < best_d {
+            best_d = d
+            best_pt = pt
+        }
+    }
+    .Some(best_pt)
+}
+
+@derive(Copy)
+enum PathLoopMode {
+    Open
+    Closed { keep_start: bool, align: Option<Point> }
+}
+
+fn path_sew_loop(
+    mut n: AutoNeedle,
+    mut router: PathRouter,
+    c: AutoCloth,
+    b: AutoBand,
+    pts: [Point],
+    mode: PathLoopMode,
+    thread: u32,
+) fails { Error } {
+    if pts.len() < 2 { return }
+    match mode {
+        .Open => {
+            path_connect_or_start(mut n, mut router, c, b, pts[0], thread, PathLink {})?
+            for i in 1..pts.len() { n.run(pts[i])? }
+        },
+        .Closed { keep_start, align } => {
+            let m = pts.len() - 1
+            let start_i = 0u64
+            let target_pt: Option<Point> = if keep_start { .None } else if align is .Some(p) { .Some(p) } else if !n.plan.events.is_empty() { .Some(n.at) } else { .None }
+            if target_pt is .Some(ref_pt) {
+                let best_d = path_dist2(ref_pt, pts[0])
+                for i in 1..m {
+                    let d = path_dist2(ref_pt, pts[i])
+                    if d < best_d {
+                        best_d = d
+                        start_i = i
+                    }
+                }
+            }
+            path_connect_or_start(mut n, mut router, c, b, pts[start_i], thread, PathLink {})?
+            for step in 1..=m {
+                n.run(pts[(start_i + step) % m])?
+            }
+        },
+    }
+}

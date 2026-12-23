@@ -1,0 +1,211 @@
+namespace magnolia
+
+// Check reachability from `src` to `dst` in a small (<= 200-node) directed graph.
+priv fn path_can_reach(adj: [Vec<u64>], src: u64, dst: u64) -> bool {
+    if src == dst { return true }
+    let seen = Vec.filled<bool>(adj.len(), false)
+    let stack: Vec<u64> = [src]
+    seen[src] = true
+    while !stack.is_empty() {
+        let u = stack.pop() ?? 0
+        for v in adj[u] {
+            if v == dst { return true }
+            if !seen[v] {
+                seen[v] = true
+                stack.push(v)
+            }
+        }
+    }
+    false
+}
+
+priv fn path_layer_center(b: AutoBand) -> Point {
+    Point { x: (b.min.x + b.max.x) / 2, y: (b.min.y + b.max.y) / 2 }
+}
+
+const PATH_EXACT: u64 = 512
+
+fn path_window(count: u64) -> u64 {
+    if count <= PATH_EXACT { count } else { 64 }
+}
+
+fn path_strip(a: Point, b: Point) -> std.Ordering {
+    let row = a.y / 32
+    let other = b.y / 32
+    if row != other { row.cmp(other) }
+    else if row % 2 == 0 { a.x.cmp(b.x) }
+    else { b.x.cmp(a.x) }
+}
+
+priv fn path_order_group_layers(
+    indices: [u64],
+    layers: [AutoLayer],
+    start_from: Point,
+    first_largest: bool,
+) -> (Vec<u64>, Point) {
+    let m = indices.len()
+    if m == 0 { return ([], start_from) }
+    if m == 1 {
+        let idx = indices[0]
+        return ([idx], path_layer_center(layers[idx].band))
+    }
+    let pending = indices.to_vec()
+    let first = pending[0]
+    if m > PATH_EXACT {
+        pending.sort_by { a, b => path_strip(path_layer_center(layers[a].band), path_layer_center(layers[b].band)) }
+    }
+    let window = path_window(m)
+    let cur = start_from
+    for at in 0..m {
+        let best = at
+        if at == 0 && first_largest {
+            for k in 0..m { if pending[k] == first { best = k; break } }
+        } else {
+            let distance = 9223372036854775807i64
+            for k in at..std.num.min(m, at + window) {
+                let d = path_dist2(cur, path_layer_center(layers[pending[k]].band))
+                if d < distance { distance = d; best = k }
+            }
+        }
+        std.slice.rotate(mut pending, at, best, best + 1)
+        cur = path_layer_center(layers[pending[at]].band)
+    }
+    (pending, cur)
+}
+
+priv struct PathColorGroup {
+    items: Vec<u64>
+    total_area: u64 = 0
+    max_region_area: u64 = 0
+}
+
+// On busy artwork, consolidate similar threads for small accents. Keep
+// broad tonal bands and direction edits distinct until the format limit.
+priv fn path_palette(mut layers: Vec<AutoLayer>, design: Design, mut warnings: Vec<str>) {
+    let palette: Vec<u32> = []
+    let chosen = Map.new<u32, u32>()
+    let coverage = Map.new<u32, u64>()
+    let protected = Set.new<u32>()
+    for layer in layers {
+        let rgb = layer.thread
+        coverage.insert(rgb, (coverage.lookup(rgb) ?? 0) + layer.band.samples.count)
+        if (layer.tonal && layer.band.samples.count >= 100) || design.regions[layer.index].direction != .Auto { protected.insert(rgb) }
+    }
+    let colors = [layer.thread for layer in layers]
+    colors.sort_by { a, b => (coverage.lookup(b) ?? 0).cmp(coverage.lookup(a) ?? 0) }
+    for rgb in colors {
+        if chosen.lookup(rgb).is_some() { continue }
+        let thread = rgb
+        if !palette.is_empty() {
+            let nearest = palette[nearest_rgb(rgb, palette)]
+            let area = coverage.lookup(rgb) ?? 0
+            let limit = if area <= 50 { 22i64 } else if area <= 400 { 12i64 } else { 6i64 }
+            let similar = coverage.len() > 24 && !protected.contains(rgb) &&
+                rgb_distance(rgb, nearest) <= 3 * limit * limit
+            if palette.len() == MAX_THREADS || similar { thread = nearest }
+        }
+        if thread == rgb { palette.push(rgb) }
+        chosen.insert(rgb, thread)
+    }
+    if chosen.len() == palette.len() { return }
+    for layer in mut layers { layer.thread = chosen.lookup(layer.thread) ?? layer.thread }
+    warnings.push("combined ${chosen.len()} colors into ${palette.len()} threads using nearest RGB matches")
+}
+
+priv fn path_order_layers(mut layers: Vec<AutoLayer>, design: Design, mut warnings: Vec<str>) {
+    if layers.len() <= 1 { return }
+    path_palette(mut layers, design, mut warnings)
+    let groups: Vec<PathColorGroup> = []
+    let group_of = Map.new<u32, u64>()
+    for i in 0..layers.len() {
+        let rgb = layers[i].thread
+        let gid = if group_of.lookup(rgb) is .Some(g) {
+            g
+        } else {
+            let g = groups.len()
+            groups.push(PathColorGroup { items: [] })
+            group_of.insert(rgb, g)
+            g
+        }
+        groups[gid].items.push(i)
+        groups[gid].total_area = groups[gid].total_area + layers[i].band.samples.count
+        let rarea = design.regions[layers[i].index].area
+        if rarea > groups[gid].max_region_area { groups[gid].max_region_area = rarea }
+    }
+    let gcount = groups.len()
+    let adj: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..gcount]
+    let indeg = Vec.filled<u64>(gcount, 0)
+    let prev_group_of_region = Map.new<u64, u64>()
+    for i in 0..layers.len() {
+        if !layers[i].tonal { continue }
+        let reg = layers[i].index
+        let g = group_of.lookup(layers[i].thread) ?? 0
+        if prev_group_of_region.lookup(reg) is .Some(prev_g) {
+            if prev_g != g && !adj[prev_g].contains(g) && !path_can_reach(adj, g, prev_g) {
+                adj[prev_g].push(g)
+                indeg[g] = indeg[g] + 1
+            }
+        }
+        prev_group_of_region.insert(reg, g)
+    }
+    let done = Vec.filled<bool>(gcount, false)
+    let ordered_indices: Vec<u64> = Vec.with_capacity<u64>(layers.len())
+    let cur = Point { x: 0, y: 0 }
+    for step in 0..gcount {
+        let pick = gcount
+        if step == 0 {
+            let best_area = 0u64
+            for g in 0..gcount {
+                if done[g] || indeg[g] != 0 { continue }
+                if pick == gcount || groups[g].max_region_area > best_area {
+                    best_area = groups[g].max_region_area
+                    pick = g
+                }
+            }
+        } else {
+            // Prefer large background grounds (>= 4000 cloth pts = 40 mm^2) before small details;
+            // among equally prioritized ready groups, pick nearest to current needle position.
+            let has_large = for g in 0..gcount {
+                if !done[g] && indeg[g] == 0 && groups[g].total_area >= 4000 {
+                    break true
+                }
+            } else { false }
+            let best_d = 9223372036854775807i64
+            for g in 0..gcount {
+                if done[g] || indeg[g] != 0 { continue }
+                if has_large && groups[g].total_area < 4000 { continue }
+                // Sample up to 32 items in group to estimate distance to `cur`.
+                let items = groups[g].items
+                let stride_s = std.num.max(1u64, (items.len() + 31) / 32)
+                let gd = 9223372036854775807i64
+                let k = 0u64
+                while k < items.len() {
+                    let d = path_dist2(cur, path_layer_center(layers[items[k]].band))
+                    if d < gd { gd = d }
+                    k = k + stride_s
+                }
+                if pick == gcount || gd < best_d {
+                    best_d = gd
+                    pick = g
+                }
+            }
+        }
+        done[pick] = true
+        for nxt in adj[pick] { indeg[nxt] = indeg[nxt] - 1 }
+        let (sub_order, next_cur) = path_order_group_layers(
+            groups[pick].items, layers, cur, step == 0,
+        )
+        for idx in sub_order { ordered_indices.push(idx) }
+        cur = next_cur
+    }
+    let old = std.mem.take(mut layers)
+    let out: Vec<AutoLayer> = Vec.with_capacity<AutoLayer>(old.len())
+    let slots: Vec<Option<AutoLayer>> = []
+    for layer in move old { slots.push(.Some(move layer)) }
+    for idx in ordered_indices {
+        if std.mem.replace(mut slots[idx], .None) is .Some(layer) {
+            out.push(move layer)
+        }
+    }
+    layers = move out
+}

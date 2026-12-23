@@ -6,6 +6,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -274,7 +275,8 @@ def visual(subject, pixels):
 
 
 def invoke(binary, src, width, path, error=None):
-    cmd = [binary, "digitize", src, "--width", f"{width}mm", "-o", path]
+    size = [] if width is None else ["--width", f"{width}mm"]
+    cmd = [binary, "digitize", src, *size, "-o", path]
     job = subprocess.run(
         cmd, check=False, capture_output=True, text=True, env={**os.environ, "PATH": ""}
     )
@@ -389,6 +391,44 @@ def check_ring(stream, preview, mm):
     return measured
 
 
+def shaded_ring(run, folder):
+    image = Image.new("RGBA", (160, 120))
+    for y in range(10, 110):
+        for x in range(10, 120):
+            if 14**2 <= (x - 65) ** 2 + (y - 60) ** 2 <= 49**2:
+                level = 70 + x + (x * 37 + y * 43) % 9
+                image.putpixel((x, y), (level, level, level, 255))
+    image.paste("#116699", (132, 20, 140, 100))
+    path = folder / "shaded-ring.png"
+    image.save(path)
+    (_, events), preview, _ = run(path, 80)
+    mask = np.asarray(image.resize((1600, 1200), Image.Resampling.NEAREST))[:, :, 3] > 0
+    assert (preview[mask] != BARE).mean() > 0.5
+    assert np.all(preview[520:680, 570:730] == BARE)
+    assert np.all(preview[:, 1160:1310] == BARE)
+    assert dominant(preview[:, 1320:1400]) == 0x116699
+    levels = [dominant(preview[320:430, x : x + 80]) & 255 for x in (350, 610, 870)]
+    assert levels[0] < levels[1] < levels[2], levels
+
+    x = y = short = changes = 0
+    travel = 0.0
+    for i, (kind, *args) in enumerate(events):
+        if kind == "C":
+            changes += 1
+        if kind in ("J", "S"):
+            length = math.dist((x, y), args) / 10
+            if kind == "J":
+                assert not i or events[i - 1] == ("T",), "untrimmed travel"
+                travel += length
+            else:
+                assert length > 0
+                short += length < 0.5
+            x, y = args
+    trims = events.count(("T",))
+    print(f"Shaded ring: {trims} trims, {travel:.1f} mm travel, {short} short stitches")
+    assert trims < 190 and travel < 1500 and short < 1300 and changes <= 12
+
+
 def samples(run, folder):
     def image(name, source, mm):
         path = folder / f"{name}.png"
@@ -440,6 +480,13 @@ def samples(run, folder):
         bands.append((area & 255).mean())
     assert bands[0] < bands[1] < bands[2], bands
 
+    large = Image.new("RGBA", (2304, 2304), (255, 0, 0, 0))
+    large.paste("#123456", (576, 576, 1728, 1728))
+    _, preview, diagnostics = image("large", large, 40)
+    assert all("2304x2304" in msg and "2000x2000" in msg for msg in diagnostics)
+    assert dominant(preview[300:500, 300:500]) == 0x123456
+    assert np.all(preview[:, :190] == BARE) and np.all(preview[610:] == BARE)
+
     ambiguous = Image.new("RGB", (30, 20), "#345678")
     _, _, diagnostics = image("solid", ambiguous, 30)
     for warning in diagnostics:
@@ -471,6 +518,48 @@ def samples(run, folder):
         max(x for x in edges if x < 250) == 245
         and min(x for x in edges if x >= 250) == 255
     )
+
+
+def automatic_size(binary, folder):
+    source = folder / "portrait.png"
+    widths = []
+    for thickness in (30, 2):
+        image = Image.new("RGBA", (123, 320))
+        image.paste("black", (16, 20, 16 + thickness, 300))
+        image.save(source)
+        sizes = set()
+        for fmt in ("pes", "dst"):
+            auto = folder / f"auto.{fmt}"
+            message = invoke(binary, source, None, auto)
+            match = re.search(r"--width (\d+(?:\.\d+)?)mm", message)
+            assert match, message
+            sizes.add(float(match[1]))
+            fixed = folder / f"fixed.{fmt}"
+            invoke(binary, source, match[1], fixed)
+            assert auto.read_bytes() == fixed.read_bytes()
+            if fmt == "dst":
+                assert sidecar(auto).read_bytes() == sidecar(fixed).read_bytes()
+        assert len(sizes) == 1
+        widths.append(sizes.pop())
+    assert 0 < widths[0] < widths[1] <= 200 * 123 / 320, widths
+    print("Automatic width fits the portrait, increases for fine detail and replays exactly")
+
+
+def check_example(binary, folder):
+    base = ROOT / "examples" / "sunbird"
+    for fmt in ("pes", "dst"):
+        name = f"sunbird.{fmt}"
+        invoke(binary, base / "sunbird.png", 80, folder / name)
+        assert (folder / name).read_bytes() == (base / name).read_bytes(), name
+        if fmt == "dst":
+            assert sidecar(folder / name).read_bytes() == sidecar(base / name).read_bytes()
+    stream = decode(base / "sunbird.pes")
+    compare(base / "sunbird.dst", *stream)
+    preview = render((1200, 1600), stream)
+    rgb = np.stack([(preview >> shift) & 255 for shift in (16, 8, 0)], axis=2)
+    with Image.open(base / "preview.png") as saved:
+        assert np.array_equal(rgb, np.asarray(saved.convert("RGB")))
+    print("The example files and decoded stitch preview match this executable")
 
 
 def invalid(binary, folder):
@@ -560,6 +649,9 @@ def main():
         subprocess.run([probe, ART / "flower.png", "edit", str(x), str(y)], check=True)
         print("The edited petal has horizontal fill at 40 and 80 mm")
         samples(run, folder)
+        shaded_ring(run, folder)
+        automatic_size(binary, folder)
+        check_example(binary, folder)
         invalid(binary, folder)
 
 

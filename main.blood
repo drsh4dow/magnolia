@@ -5,16 +5,12 @@ enum CliFormat { Pes, Dst }
 
 struct CliJob {
     input: str
-    width_mm: f64
+    width_mm: Option<f64>
     output: str
     format: CliFormat
 }
 
-fn cli_job(args: [str]) -> CliJob fails { Error } {
-    if args.len != 6 || args[0] != "digitize" || args[1].is_empty() || args[2] != "--width" || args[4] != "-o" {
-        fail Error { message: "usage: magnolia digitize input.png --width 60mm -o output.pes (or output.dst)" }
-    }
-    let width = args[3]
+fn cli_width(width: str) -> f64 fails { Error } {
     if !width.ends_with("mm") {
         fail Error { message: "expected width in millimeters, e.g. 60mm" }
     }
@@ -22,13 +18,23 @@ fn cli_job(args: [str]) -> CliJob fails { Error } {
     if !mm.is_finite() || mm <= 0.0 || mm > 200.0 {
         fail Error { message: "invalid width '$width': use a positive finite width up to 200mm" }
     }
-    let ext = std.text.ascii_lower_str(std.path.extension(args[5]) ?? "")
+    mm
+}
+
+fn cli_job(args: [str]) -> CliJob fails { Error } {
+    if (args.len != 4 && args.len != 6) || args[0] != "digitize" || args[1].is_empty() ||
+       (args.len == 6 && args[2] != "--width") || args[args.len - 2] != "-o" {
+        fail Error { message: "usage: magnolia digitize input.png [--width 60mm] -o output.pes (or output.dst)" }
+    }
+    let width_mm: Option<f64> = if args.len == 6 { .Some(cli_width(args[3])?) } else { .None }
+    let output = args[args.len - 1]
+    let ext = std.text.ascii_lower_str(std.path.extension(output) ?? "")
     let format: CliFormat = match ext {
         "pes" => .Pes,
         "dst" => .Dst,
-        _ => fail Error { message: "unsupported output extension for '${args[5]}': use .pes or .dst" },
+        _ => fail Error { message: "unsupported output extension for '$output': use .pes or .dst" },
     }
-    CliJob { input: args[1].clone(), width_mm: mm, output: args[5].clone(), format }
+    CliJob { input: args[1].clone(), width_mm, output: output.clone(), format }
 }
 
 // Atomic replacement checks the parent directory's permissions, not the file's.
@@ -58,7 +64,14 @@ fn cli_digitize(job: CliJob) needs { std.sys.Fs, std.sys.Stdio } fails { Error, 
     let data = std.sys.Fs.read_regular_bounded(job.input, PNG_MAX_BYTES)?
     let raster = decode_png(data, DecodeLimits {})?
     let design = trace(raster)?
-    let stitches = plan(design, job.width_mm)?
+    let stitches = match job.width_mm {
+        .Some(mm) => plan(design, mm)?,
+        .None => {
+            let (mm, chosen) = automatic_size(design)?
+            std.sys.Stdio.eprintln("automatic width: --width ${mm}mm")
+            chosen ?? plan(design, mm)?
+        },
+    }
     for warning in stitches.warnings { std.sys.Stdio.eprintln("warning: $warning") }
 
     cli_destination(job.output, source)?
@@ -96,9 +109,18 @@ test "digitize accepts a decimal canvas width and selects the final extension" {
     let args: Vec<str> = ["digitize", "input image.png", "--width", "60.25mm", "-o", "sample.pes.DST"]
     let job = cli_job(args)?
     assert job.input == "input image.png"
-    assert job.width_mm == 60.25
+    assert job.width_mm is .Some(mm) && mm == 60.25
     assert job.output == "sample.pes.DST"
     assert job.format == .Dst
+}
+
+test "digitize defaults to automatic width only when the flag is absent" {
+    let args: Vec<str> = ["digitize", "in.png", "-o", "out.pes"]
+    let job = cli_job(args)?
+    assert job.width_mm is .None
+    assert job.output == "out.pes" && job.format == .Pes
+    let missing: Vec<str> = ["digitize", "in.png", "--width", "-o", "out.pes"]
+    assert (try cli_job(missing)).is_err()
 }
 
 test "digitize rejects malformed and out-of-range widths" {

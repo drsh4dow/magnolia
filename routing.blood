@@ -1,0 +1,421 @@
+namespace magnolia
+
+@derive(Copy)
+priv struct PathVisit { cell: u64, parent: u32 }
+
+struct PathRouter {
+    stride: u64
+    stamp: Vec<u32>
+    parent: Vec<u32>
+    gen: u32 = 0
+    visits: u64 = 80000000
+    buckets: Vec<Vec<PathVisit>>
+}
+
+fn path_router_new(c: AutoCloth) -> PathRouter {
+    let n = c.owners.len()
+    PathRouter {
+        stride: c.stride,
+        buckets: [Vec.new<PathVisit>() for _ in 0..129],
+        stamp: Vec.filled<u32>(n, 0),
+        parent: Vec.filled<u32>(n, 0),
+    }
+}
+
+fn path_ok(c: AutoCloth, owner: u32, same_owner: bool, p: Point) -> bool {
+    let v = c.at(p)
+    if v == 0 { return false }
+    if same_owner { v == owner } else { v / AUTO_SHADES == owner / AUTO_SHADES }
+}
+
+priv fn path_same_region(c: AutoCloth, owner: u32, p: Point) -> bool {
+    let v = c.at(p)
+    v != 0 && v / AUTO_SHADES == owner / AUTO_SHADES
+}
+
+priv fn path_is_edge(c: AutoCloth, owner: u32, same_owner: bool, p: Point) -> bool {
+    if !path_ok(c, owner, same_owner, p) { return false }
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            if dx == 0 && dy == 0 { continue }
+            if !path_ok(c, owner, same_owner, Point { x: p.x + dx, y: p.y + dy }) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Two-cell perimeter ribbon: hugs outer/hole boundaries within 0.2 mm without
+// failing at 1-step-inset track starts or diagonally pinched corners.
+priv fn path_near_edge(c: AutoCloth, owner: u32, same_owner: bool, p: Point) -> bool {
+    if !path_ok(c, owner, same_owner, p) { return false }
+    if path_is_edge(c, owner, same_owner, p) { return true }
+    path_is_edge(c, owner, same_owner, Point { x: p.x + 1, y: p.y }) ||
+        path_is_edge(c, owner, same_owner, Point { x: p.x - 1, y: p.y }) ||
+        path_is_edge(c, owner, same_owner, Point { x: p.x, y: p.y + 1 }) ||
+        path_is_edge(c, owner, same_owner, Point { x: p.x, y: p.y - 1 })
+}
+
+priv fn path_cell_ok(c: AutoCloth, owner: u32, same_owner: bool, edge_only: bool, p: Point) -> bool {
+    if edge_only { path_near_edge(c, owner, same_owner, p) } else { path_ok(c, owner, same_owner, p) }
+}
+
+// Strict 4-connected supercover line check: every grid cell touched by the
+// continuous segment (including both orthogonal corners on diagonal steps)
+// must belong to the allowed region/band. Endpoints may lie on a 1-step
+// auto_tip overlap in the same region while interior steps stay in `owner`.
+fn path_segment_inside(c: AutoCloth, owner: u32, same_owner: bool, a: Point, b: Point) -> bool {
+    path_segment_ok(c, owner, same_owner, false, a, b)
+}
+
+priv fn path_segment_ok(c: AutoCloth, owner: u32, same_owner: bool, edge_only: bool, a: Point, b: Point) -> bool {
+    if !path_same_region(c, owner, a) || !path_same_region(c, owner, b) { return false }
+    if a == b { return true }
+    let dx = (b.x - a.x).abs()
+    let dy = (b.y - a.y).abs()
+    let sx = if b.x >= a.x { 1i64 } else { -1i64 }
+    let sy = if b.y >= a.y { 1i64 } else { -1i64 }
+    let x = a.x
+    let y = a.y
+    let err = dx - dy
+    while x != b.x || y != b.y {
+        if x == b.x {
+            y = y + sy
+            let pt = Point { x, y }
+            if pt != b && !path_cell_ok(c, owner, same_owner, edge_only, pt) { return false }
+        } else if y == b.y {
+            x = x + sx
+            let pt = Point { x, y }
+            if pt != b && !path_cell_ok(c, owner, same_owner, edge_only, pt) { return false }
+        } else {
+            let e2 = 2 * err
+            if e2 > -dy && e2 < dx {
+                let c1 = Point { x: x + sx, y }
+                let c2 = Point { x, y: y + sy }
+                if !path_cell_ok(c, owner, same_owner, edge_only, c1) { return false }
+                if !path_cell_ok(c, owner, same_owner, edge_only, c2) { return false }
+                x = x + sx
+                y = y + sy
+                let pt = Point { x, y }
+                if pt != b && !path_cell_ok(c, owner, same_owner, edge_only, pt) { return false }
+                err = err - dy + dx
+            } else if e2 > -dy {
+                x = x + sx
+                let pt = Point { x, y }
+                if pt != b && !path_cell_ok(c, owner, same_owner, edge_only, pt) { return false }
+                err = err - dy
+            } else {
+                y = y + sy
+                let pt = Point { x, y }
+                if pt != b && !path_cell_ok(c, owner, same_owner, edge_only, pt) { return false }
+                err = err + dx
+            }
+        }
+    }
+    true
+}
+
+fn path_dist2(a: Point, b: Point) -> i64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+fn path_mdist(a: Point, b: Point) -> i64 {
+    (b.x - a.x).abs() + (b.y - a.y).abs()
+}
+
+priv fn path_index(stride: u64, p: Point) -> u64 {
+    p.y.to_u64() * stride + p.x.to_u64()
+}
+
+priv fn path_point_of(stride: u64, idx: u64) -> Point {
+    Point { x: (idx % stride).to_i64(), y: (idx / stride).to_i64() }
+}
+
+priv fn path_smooth(c: AutoCloth, owner: u32, same_owner: bool, edge_only: bool, raw: [Point]) -> Vec<Point> {
+    let out: Vec<Point> = []
+    if raw.len() <= 1 { return out }
+    let i = 0u64
+    let last = raw.len() - 1
+    while i < last {
+        let best = i + 1
+        let limit = std.num.min(last, i + 40)
+        let j = limit
+        while j > i + 1 {
+            if path_segment_ok(c, owner, same_owner, edge_only, raw[i], raw[j]) {
+                best = j
+                break
+            }
+            j = j - 1
+        }
+        out.push(raw[best])
+        i = best
+    }
+    out
+}
+
+@derive(Copy)
+enum PathCorridor { Interior, Tone, Rim, ToneRim, Seam }
+
+// The bucket number counts moves away from the target. A four-connected
+// step changes Manhattan distance by one, so each detour costs two steps.
+fn PathRouter.route(
+    mut r: PathRouter, c: AutoCloth, owner: u32, from: Point, to: Point,
+    corridor: PathCorridor, max_len: i64,
+) -> Option<Vec<Point>> {
+    let same_owner = corridor is .Tone | .ToneRim
+    let edge_only = corridor is .Rim | .ToneRim
+    let (detour_mult, detour_bias, max_visits) = match corridor {
+        .Interior => (3i64, 50i64, 2048u64),
+        .Tone => (2i64, 20i64, 2048u64),
+        .Rim | .ToneRim => (4i64, 60i64, 2048u64),
+        .Seam => (2i64, 16i64, 512u64),
+    }
+    if from == to { return .Some([]) }
+    if !path_same_region(c, owner, from) || !path_same_region(c, owner, to) { return .None }
+    let mdist = path_mdist(from, to)
+    let cap = std.num.min(max_len, detour_mult * mdist + detour_bias)
+    if mdist > cap { return .None }
+    if path_segment_ok(c, owner, same_owner, edge_only, from, to) {
+        return .Some([to])
+    }
+    if !edge_only {
+        let elbows = [Point { x: from.x, y: to.y }, Point { x: to.x, y: from.y }]
+        for elbow in elbows {
+            if path_ok(c, owner, same_owner, elbow) &&
+                path_segment_ok(c, owner, same_owner, false, from, elbow) &&
+                path_segment_ok(c, owner, same_owner, false, elbow, to) {
+                return .Some([elbow, to])
+            }
+        }
+    }
+    if r.visits == 0 { return .None }
+    let slack = std.num.min(128u64, ((cap - mdist) / 2).to_u64())
+    r.gen += 1
+    let gen = r.gen
+    let stride = r.stride
+    let start_idx = path_index(stride, from)
+    let goal_idx = path_index(stride, to)
+    for i in 0..=slack { r.buckets[i].clear() }
+    r.buckets[0].push(PathVisit { cell: start_idx, parent: start_idx.to_u32() })
+    let cur_b = 0u64
+    let visited = 0u64
+    let found = false
+    while cur_b <= slack {
+        let .Ok(PathVisit { cell: u, parent: par }) = try r.buckets[cur_b].pop() else {
+            cur_b += 1
+            continue
+        }
+        if r.stamp[u] == gen { continue }
+        r.stamp[u] = gen
+        r.parent[u] = par
+        if u == goal_idx {
+            found = true
+            break
+        }
+        visited += 1
+        r.visits -= 1
+        if visited >= max_visits || r.visits == 0 { break }
+        let distance = path_mdist(path_point_of(stride, u), to)
+        // The outside row and column of the grid never have an owner.
+        for v in [u + 1, u - 1, u + stride, u - stride] {
+            if r.stamp[v] == gen { continue }
+            let p = path_point_of(stride, v)
+            let bucket = if path_mdist(p, to) < distance { cur_b } else { cur_b + 1 }
+            if bucket <= slack && (v == goal_idx || path_cell_ok(c, owner, same_owner, edge_only, p)) {
+                r.buckets[bucket].push(PathVisit { cell: v, parent: u.to_u32() })
+            }
+        }
+    }
+    if !found { return .None }
+    let rev: Vec<Point> = []
+    let cur = goal_idx
+    loop {
+        rev.push(path_point_of(stride, cur))
+        if cur == start_idx { break }
+        cur = r.parent[cur].to_u64()
+    }
+    rev.reverse()
+    .Some(path_smooth(c, owner, same_owner, edge_only, rev))
+}
+
+// Check whether every intermediate point between raw[i] and raw[j] stays
+// within tol = 1.5 grid steps (0.15 mm) of segment raw[i]..raw[j] and projects
+// onto the segment. Pure exact i64 arithmetic.
+priv fn path_chord_close(raw: [Point], i: u64, j: u64) -> bool {
+    let a = raw[i]
+    let b = raw[j]
+    let vx = b.x - a.x
+    let vy = b.y - a.y
+    let len2 = vx * vx + vy * vy
+    if len2 == 0 { return false }
+    for k in (i + 1)..j {
+        let p = raw[k]
+        let wx = p.x - a.x
+        let wy = p.y - a.y
+        let dot = wx * vx + wy * vy
+        if dot < 0 || dot > len2 { return false }
+        let cross = wx * vy - wy * vx
+        // (cross / len)^2 <= (1.5)^2 = 9/4  <=>  4 * cross^2 <= 9 * len2
+        if 4 * cross * cross > 9 * len2 { return false }
+    }
+    true
+}
+
+priv fn path_collapse_collinear(pts: [Point]) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for p in pts {
+        let n = out.len()
+        if n > 0 && out[n - 1] == p { continue }
+        if n >= 2 {
+            let a = out[n - 2]
+            let b = out[n - 1]
+            let dx1 = b.x - a.x
+            let dy1 = b.y - a.y
+            let dx2 = p.x - b.x
+            let dy2 = p.y - b.y
+            // Merge only forward collinear steps, never immediate 180-degree reversals.
+            if dx1 * dy2 == dy1 * dx2 && dx1 * dx2 + dy1 * dy2 > 0 {
+                out[n - 1] = p
+                continue
+            }
+        }
+        out.push(p)
+    }
+    out
+}
+
+// Simplify an open polyline while staying strictly inside the region and
+// within 0.15 mm of every original vertex.
+priv fn path_simplify_open(c: AutoCloth, owner: u32, raw: [Point]) -> Vec<Point> {
+    let col = path_collapse_collinear(raw)
+    if col.len() <= 2 { return col }
+    let out: Vec<Point> = [col[0]]
+    let i = 0u64
+    let last = col.len() - 1
+    while i < last {
+        let best = i + 1
+        let limit = std.num.min(last, i + 64)
+        let j = i + 2
+        while j <= limit {
+            // Stop advancing across a sharp 180-degree tip (e.g. thin right angle).
+            if col[j] == col[i] { break }
+            if path_chord_close(col, i, j) && path_segment_inside(c, owner, false, col[i], col[j]) {
+                best = j
+            }
+            j = j + 1
+        }
+        out.push(col[best])
+        i = best
+    }
+    out
+}
+
+// Walk the 4-connected exterior perimeter of one component starting at its
+// top-left-most point. Returns (points, closed) where closed is false for
+// zero-area 1-step-wide thin strokes (preventing 100% return retracing).
+fn path_component_outline(c: AutoCloth, owner: u32, start: Point, max_steps: u64) -> (Vec<Point>, bool) fails { Error } {
+    let raw: Vec<Point> = [start]
+    let p = start
+    let heading = 0u64
+    let first_heading = 0u64
+    let area2 = 0i64
+    for i in 0..=max_steps {
+        let next = (heading + 3) % 4
+        let turns = 0u64
+        while turns < 4 && c.at(auto_step(p, next)) != owner {
+            next = (next + 1) % 4
+            turns = turns + 1
+        }
+        if turns == 4 { return ([start], false) }
+        if i == 0 {
+            first_heading = next
+        } else if p == start && next == first_heading {
+            break
+        }
+        let q = auto_step(p, next)
+        area2 = area2 + p.x * q.y - q.x * p.y
+        raw.push(q)
+        heading = next
+        p = q
+        if i == max_steps {
+            fail Error { message: "cannot close a rounded outline; try a larger width" }
+        }
+    }
+    if area2 == 0 {
+        // Zero-area thin stroke: truncate after the last first-visit point so
+        // open lines and spurs are not retraced back to the start.
+        let seen = Set.new<u64>()
+        let last_new = 0u64
+        for i in 0..raw.len() {
+            let key = path_index(c.stride, raw[i])
+            if seen.insert(key) { last_new = i }
+        }
+        let open: Vec<Point> = []
+        for i in 0..=last_new { open.push(raw[i]) }
+        return (path_simplify_open(c, owner, open), false)
+    }
+    let simp = path_simplify_open(c, owner, raw)
+    (simp, true)
+}
+
+fn path_band_is_thin(c: AutoCloth, b: AutoBand) -> bool {
+    let width = b.max.x - b.min.x + 2
+    let height = b.max.y - b.min.y + 2
+    if std.num.min(width, height) <= 5 { return true }
+    let stride = c.stride
+    let owner = b.owner
+    for y in (b.min.y + 2)..=(b.max.y - 2) {
+        let row = y.to_u64() * stride
+        for x in (b.min.x + 2)..=(b.max.x - 2) {
+            let i = row + x.to_u64()
+            if c.owners[i] != owner { continue }
+            // Check 4-neighbors and their 4-neighbors (Manhattan radius 2).
+            if c.owners[i - 1] == owner && c.owners[i + 1] == owner &&
+                c.owners[i - stride] == owner && c.owners[i + stride] == owner &&
+                c.owners[i - 2] == owner && c.owners[i + 2] == owner &&
+                c.owners[i - 2 * stride] == owner && c.owners[i + 2 * stride] == owner &&
+                c.owners[i - stride - 1] == owner && c.owners[i - stride + 1] == owner &&
+                c.owners[i + stride - 1] == owner && c.owners[i + stride + 1] == owner {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Find all 4-connected components of `b.owner` inside its bounding box.
+// Returns the top-left-most point and point count of each component.
+fn path_band_components(c: AutoCloth, b: AutoBand, mut router: PathRouter) -> Vec<(Point, u64)> {
+    let out: Vec<(Point, u64)> = []
+    router.gen += 1
+    let gen = router.gen
+    let stride = c.stride
+    let queue: Vec<u64> = []
+    for y in b.min.y..=b.max.y {
+        let row_base = y.to_u64() * stride
+        for x in b.min.x..=b.max.x {
+            let idx = row_base + x.to_u64()
+            if c.owners[idx] != b.owner || router.stamp[idx] == gen { continue }
+            let first = Point { x, y }
+            router.stamp[idx] = gen
+            queue.clear()
+            queue.push(idx)
+            let head = 0u64
+            while head < queue.len() {
+                let u = queue[head]
+                head = head + 1
+                for v in [u + 1, u - 1, u + stride, u - stride] {
+                    if router.stamp[v] != gen && c.owners[v] == b.owner {
+                        router.stamp[v] = gen
+                        queue.push(v)
+                    }
+                }
+            }
+            out.push((first, queue.len()))
+        }
+    }
+    out
+}

@@ -8,8 +8,9 @@ pub struct Raster { width: u64, height: u64, pixels: Vec<u8> }
 @derive(Copy)
 pub struct DecodeLimits {
     axis: u64 = 4096
-    pixels: u64 = 4000000
-    scanlines: u64 = 33554432
+    pixels: u64 = 16777216
+    // 128 MiB of RGBA16 plus space for Adam7 filter bytes.
+    scanlines: u64 = 135266304
 }
 
 @derive(Copy, Eq)
@@ -72,16 +73,19 @@ pub struct Dst { bytes: Vec<u8>, threads: str }
 const MAX_EVENTS: u64 = 200000
 const MAX_THREADS: u64 = 200
 
+fn rgb_distance(a: u32, b: u32) -> i64 {
+    let r = (a >> 16).to_i64() - (b >> 16).to_i64()
+    let g = ((a >> 8) & 255).to_i64() - ((b >> 8) & 255).to_i64()
+    let blue = (a & 255).to_i64() - (b & 255).to_i64()
+    r * r + g * g + blue * blue
+}
+
 // A tie keeps the earlier palette entry. Squared RGB distance is at most 3 * 255².
 fn nearest_rgb(rgb: u32, palette: [u32]) -> u64 {
     let best = 195076i64
     let index = 0u64
     for i in 0..palette.len() {
-        let color = palette[i]
-        let r = (rgb >> 16).to_i64() - (color >> 16).to_i64()
-        let g = ((rgb >> 8) & 255).to_i64() - ((color >> 8) & 255).to_i64()
-        let b = (rgb & 255).to_i64() - (color & 255).to_i64()
-        let distance = r * r + g * g + b * b
+        let distance = rgb_distance(rgb, palette[i])
         if distance < best {
             best = distance
             index = i

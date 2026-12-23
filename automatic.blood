@@ -2,7 +2,7 @@ namespace magnolia
 
 // Map source pixel edges once, using the same scale on both axes. The inverse
 // gives the source pixel covering each open 0.1 mm interval between edges.
-priv struct AutoAxis { edges: Vec<i64>, source: Vec<u64> }
+struct AutoAxis { edges: Vec<i64>, source: Vec<u64> }
 
 priv fn auto_axis(count: u64, width: u64, mm: f64) -> AutoAxis fails { Error } {
     let edges: Vec<i64> = [0]
@@ -39,37 +39,45 @@ priv fn auto_gaps(d: Design, axis: AutoAxis, columns: bool, mm: f64, mut warning
 
 // Zero is bare. Divide by AUTO_SHADES for the region, take the remainder
 // for its tone. At exposed edges, inset the needle by the thread radius.
-priv const AUTO_SHADES: u32 = 6
+const AUTO_SHADES: u32 = 6
 
-priv struct AutoCloth { stride: u64, owners: Vec<u32> }
+struct AutoCloth { stride: u64, owners: Vec<u32> }
 
-priv fn AutoCloth.at(c: AutoCloth, p: Point) -> u32 {
+fn AutoCloth.at(c: AutoCloth, p: Point) -> u32 {
     if p.x < 0 || p.y < 0 || p.x.to_u64() >= c.stride || (p.y.to_u64() + 1) * c.stride > c.owners.len() { return 0 }
     c.owners[p.y.to_u64() * c.stride + p.x.to_u64()]
 }
 
-priv struct AutoBand {
+struct AutoBand {
     owner: u32
     first: Point
     min: Point
     max: Point
+    samples: ToneSum = ToneSum {}
+}
+
+struct ToneSum {
     count: u64 = 0
     red: u64 = 0
     green: u64 = 0
     blue: u64 = 0
 }
 
-priv fn AutoBand.add(mut b: AutoBand, p: Point, color: u32) {
+fn AutoBand.add(mut b: AutoBand, p: Point, color: u32) {
     b.min.x = std.num.min(b.min.x, p.x)
     b.max.x = std.num.max(b.max.x, p.x)
     b.max.y = p.y
+    b.samples.add(color)
+}
+
+fn ToneSum.add(mut b: ToneSum, color: u32) {
     b.count = b.count + 1
     b.red = b.red + (color / 65536).to_u64()
     b.green = b.green + (color / 256 % 256).to_u64()
     b.blue = b.blue + (color % 256).to_u64()
 }
 
-priv fn AutoBand.color(b: AutoBand) -> u32 {
+fn ToneSum.mean(b: ToneSum) -> u32 {
     let half = b.count / 2
     let r = (b.red + half) / b.count
     let g = (b.green + half) / b.count
@@ -77,19 +85,20 @@ priv fn AutoBand.color(b: AutoBand) -> u32 {
     (r * 65536 + g * 256 + v).to_u32()
 }
 
-priv struct AutoPatch {
+struct AutoPatch {
     index: u64
     low: u32 = 2550
     high: u32 = 0
     bands: Vec<AutoBand>
+    palette: Vec<u32> = []
 }
 
-priv fn AutoPatch.tonal(p: AutoPatch) -> bool {
+fn AutoPatch.tonal(p: AutoPatch) -> bool {
     // A one-level variation in all three channels changes weighted luma by ten.
-    p.high - p.low > 10
+    !p.palette.is_empty() || p.high > p.low + 10
 }
 
-priv fn auto_light(color: u32) -> u32 {
+fn auto_light(color: u32) -> u32 {
     // Approximate luma keeps red-to-green ramps distinct even at equal RGB sums.
     3 * (color / 65536) + 6 * (color / 256 % 256) + color % 256
 }
@@ -101,9 +110,6 @@ priv fn auto_cloth(d: Design, xs: AutoAxis, ys: AutoAxis, mut patches: Vec<AutoP
         if id > patches.len() || d.samples[i] > 16777215 {
             fail Error { message: "invalid region or RGB sample at source pixel $i" }
         }
-        let light = auto_light(d.samples[i])
-        patches[id - 1].low = std.num.min(patches[id - 1].low, light)
-        patches[id - 1].high = std.num.max(patches[id - 1].high, light)
     }
     let stride = xs.source.len() + 1
     let owners = Vec.filled<u32>(stride * (ys.source.len() + 1), 0)
@@ -128,41 +134,15 @@ priv fn auto_cloth(d: Design, xs: AutoAxis, ys: AutoAxis, mut patches: Vec<AutoP
             if owners[i - 1] / AUTO_SHADES != id && owners[i + 1] / AUTO_SHADES != id &&
                 owners[i - stride] / AUTO_SHADES != id && owners[i + stride] / AUTO_SHADES != id {
                 owners[i] = 0
-                continue
             }
-            let k = id.to_u64() - 1
-            let color = d.samples[ys.source[y] * d.width + xs.source[x]]
-            let spread = patches[k].high - patches[k].low
-            let shade = if patches[k].tonal() {
-                (auto_light(color) - patches[k].low) * AUTO_SHADES / (spread + 1)
-            } else { 0u32 }
-            let p = Point { x: x.to_i64(), y: y.to_i64() }
-            let owner = id * AUTO_SHADES + shade
-            owners[i] = owner
-            while patches[k].bands.len() <= shade.to_u64() {
-                patches[k].bands.push(AutoBand { owner: 0, first: p, min: p, max: p })
-            }
-            if patches[k].bands[shade.to_u64()].count == 0 {
-                patches[k].bands[shade.to_u64()] = AutoBand { owner, first: p, min: p, max: p }
-            }
-            patches[k].bands[shade.to_u64()].add(p, color)
         }
     }
-    AutoCloth { stride, owners }
+    let cloth = AutoCloth { stride, owners }
+    path_assign_tonal(d, xs, ys, mut cloth, mut patches)
+    cloth
 }
 
-// A connector or a satin diagonal needs more than two good endpoints.
-// Require its entire rounded bounding rectangle to be inside one region.
-priv fn AutoCloth.covers(c: AutoCloth, owner: u32, a: Point, b: Point) -> bool {
-    for y in std.num.min(a.y, b.y)..=std.num.max(a.y, b.y) {
-        for x in std.num.min(a.x, b.x)..=std.num.max(a.x, b.x) {
-            if c.at(Point { x, y }) / AUTO_SHADES != owner / AUTO_SHADES { return false }
-        }
-    }
-    true
-}
-
-priv struct AutoNeedle {
+struct AutoNeedle {
     plan: Plan
     thread: u32 = 0
     at: Point
@@ -176,7 +156,7 @@ priv fn AutoNeedle.emit(mut n: AutoNeedle, event: Event) fails { Error } {
 }
 
 // Only start a block when there is actual sewing to follow it.
-priv fn AutoNeedle.start(mut n: AutoNeedle, p: Point, thread: u32) fails { Error } {
+fn AutoNeedle.start(mut n: AutoNeedle, p: Point, thread: u32) fails { Error } {
     if n.plan.events.is_empty() {
         n.plan.initial = thread
         n.emit(.Jump(p))?
@@ -193,17 +173,24 @@ priv fn AutoNeedle.start(mut n: AutoNeedle, p: Point, thread: u32) fails { Error
     n.at = p
 }
 
-// Only axial runs are subdivided. Satin crossings are single penetrations.
-priv fn AutoNeedle.sew(mut n: AutoNeedle, p: Point) fails { Error } {
+// Satin crossings are single penetrations; never emit unintended zero-length sews.
+fn AutoNeedle.sew(mut n: AutoNeedle, p: Point) fails { Error } {
+    if p == n.at { return }
     n.emit(.Sew(p))?
     n.at = p
 }
 
-priv fn AutoNeedle.run(mut n: AutoNeedle, p: Point) fails { Error } {
+fn AutoNeedle.run(mut n: AutoNeedle, p: Point) fails { Error } {
     let start = n.at
+    if start == p { return }
     let dx = p.x - start.x
     let dy = p.y - start.y
-    let count = (dx.abs() + dy.abs() + 29) / 30
+    let dist2 = dx * dx + dy * dy
+    let count = (dx.abs() + dy.abs() + 41) / 42
+    if count < 1 { count = 1 }
+    while dist2 > 900 * count * count {
+        count = count + 1
+    }
     for i in 1..=count {
         let x = (start.x * count + i * dx + count / 2) / count
         let y = (start.y * count + i * dy + count / 2) / count
@@ -211,7 +198,7 @@ priv fn AutoNeedle.run(mut n: AutoNeedle, p: Point) fails { Error } {
     }
 }
 
-priv fn auto_step(p: Point, heading: u64) -> Point {
+fn auto_step(p: Point, heading: u64) -> Point {
     if heading == 0 { return Point { x: p.x + 1, y: p.y } }
     if heading == 1 { return Point { x: p.x, y: p.y + 1 } }
     if heading == 2 { return Point { x: p.x - 1, y: p.y } }
@@ -265,175 +252,23 @@ priv fn auto_rails(d: Design, r: Region, xs: AutoAxis, ys: AutoAxis, c: AutoClot
     loops
 }
 
-// Keep the outside on the left. Every edge walked here joins adjacent
-// interior points. Merge collinear steps without cutting across corners.
-priv fn auto_outline(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, thread: u32) fails { Error } {
-    let p = b.first
-    let heading = 0u64
-    let first_heading = 0u64
-    n.start(p, thread)?
-    for i in 0..=4 * b.count {
-        let next = (heading + 3) % 4
-        let turns = 0u64
-        while turns < 4 && c.at(auto_step(p, next)) != b.owner {
-            next = (next + 1) % 4
-            turns = turns + 1
-        }
-        if i == 0 {
-            first_heading = next
-        } else if p == b.first && next == first_heading {
-            n.run(p)?
-            return
-        }
-        if heading != next { n.run(p)? }
-        heading = next
-        p = auto_step(p, heading)
-    }
-    fail Error { message: "cannot close a rounded outline; try a larger width" }
-}
-
 @derive(Copy)
-priv struct AutoSpan { row: i64, left: i64, right: i64, track: u64 }
+struct AutoSpan { row: i64, left: i64, right: i64, track: u64 }
 
-priv fn auto_point(vertical: bool, row: i64, x: i64) -> Point {
+fn auto_point(vertical: bool, row: i64, x: i64) -> Point {
     if vertical { Point { x: row, y: x } } else { Point { x, y: row } }
 }
 
-// Follow each uninterrupted strip on its own. Alternating whole scan lines
-// would move the needle across a hole twice on every pass.
-priv fn auto_tracks(c: AutoCloth, b: AutoBand, vertical: bool, pitch: i64) -> Vec<Vec<AutoSpan>> fails { Error } {
-    let tracks: Vec<Vec<AutoSpan>> = []
-    let previous: Vec<AutoSpan> = []
-    let current: Vec<AutoSpan> = []
-    let first = if vertical { b.min.y } else { b.min.x }
-    let last = if vertical { b.max.y } else { b.max.x }
-    let row = if vertical { b.min.x } else { b.min.y }
-    let end = if vertical { b.max.x } else { b.max.y }
-    let total = 0u64
-    while row <= end {
-        let i = 0u64
-        let x = first
-        while x <= last {
-            if c.at(auto_point(vertical, row, x)) != b.owner { x = x + 1; continue }
-            let left = x
-            while x < last && c.at(auto_point(vertical, row, x + 1)) == b.owner { x = x + 1 }
-            while i < previous.len() && previous[i].right < left { i = i + 1 }
-            let track = tracks.len()
-            if i < previous.len() && previous[i].left <= x {
-                track = previous[i].track
-                i = i + 1
-            } else { tracks.push([]) }
-            let span = AutoSpan { row, left, right: x, track }
-            tracks[track].push(span)
-            current.push(span)
-            total = total + 1
-            if total > 200000 { fail Error { message: "too many disconnected stitch spans; simplify the artwork" } }
-            x = x + 1
-        }
-        std.mem.swap(mut previous, mut current)
-        current.clear()
-        row = row + pitch
-    }
-    tracks
-}
+struct AutoLayer { band: AutoBand, index: u64, tonal: bool, thread: u32 }
 
-// Overlap neighboring tones by one step, never across a region boundary.
-priv fn auto_tip(c: AutoCloth, b: AutoBand, p: Point, vertical: bool, right: bool) -> Point {
-    let heading = if vertical { 1u64 } else { 0u64 }
-    if !right { heading = heading + 2 }
-    let tip = auto_step(p, heading)
-    if c.at(tip) / AUTO_SHADES == b.owner / AUTO_SHADES { tip } else { p }
-}
-
-// Round a stair step along one of its two elbows rather than cutting the
-// thread at every pixel of a curve. Never route through a missing corner.
-priv fn auto_join(mut n: AutoNeedle, c: AutoCloth, owner: u32, p: Point) -> bool fails { Error } {
-    let a = n.at
-    if (p.x - a.x).abs() + (p.y - a.y).abs() > 60 { return false }
-    let elbows = [Point { x: a.x, y: p.y }, Point { x: p.x, y: a.y }]
-    for corner in elbows {
-        if c.covers(owner, a, corner) && c.covers(owner, corner, p) {
-            n.run(corner)?
-            n.run(p)?
-            return true
-        }
-    }
-    false
-}
-
-priv fn auto_track(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, spans: [AutoSpan], vertical: bool, satin: bool, thread: u32) fails { Error } {
-    for i in 0..spans.len() {
-        let right = i % 2 == 0
-        let span = spans[i]
-        let start = auto_point(vertical, span.row, if right { span.left } else { span.right })
-        let end = auto_point(vertical, span.row, if right { span.right } else { span.left })
-        let a = auto_tip(c, b, start, vertical, !right)
-        let z = auto_tip(c, b, end, vertical, right)
-        let zigzag = satin && span.right - span.left <= 45
-        if i != 0 && zigzag && (z.x - n.at.x).abs() + (z.y - n.at.y).abs() <= 60 && c.covers(b.owner, n.at, z) {
-            n.sew(z)?
-            continue
-        }
-        if i == 0 || !auto_join(mut n, c, b.owner, a)? {
-            // A one-point row can only start a run along the other axis.
-            if a == z { z = auto_tip(c, b, a, !vertical, true) }
-            if a == z { z = auto_tip(c, b, a, !vertical, false) }
-            n.start(a, thread)?
-        }
-        if zigzag { n.sew(z)? } else { n.run(z)? }
-    }
-}
-
-priv struct AutoLayer { band: AutoBand, index: u64, tonal: bool, thread: u32 }
-
-// Move a flat detail up to its thread only across disjoint work. Each
-// band can extend one step for compensation and one for the thread radius.
-priv fn auto_reuse(mut layers: [AutoLayer]) {
-    for i in 1..layers.len() {
-        if layers[i].tonal { continue }
-        let j = i
-        while j > 0 && !layers[j - 1].tonal {
-            if layers[j - 1].thread == layers[i].thread {
-                std.slice.rotate(mut layers, j, i, i + 1)
-                break
-            }
-            let a = layers[j - 1].band
-            let b = layers[i].band
-            if a.max.x + 4 >= b.min.x && b.max.x + 4 >= a.min.x &&
-                a.max.y + 4 >= b.min.y && b.max.y + 4 >= a.min.y { break }
-            j -= 1
-        }
-    }
-}
-
-// When the artwork needs more blocks than PES can hold, reuse a thread
-// before moving on to another color. Keep the larger regions' colors first.
-priv fn auto_group(mut layers: Vec<AutoLayer>, mut warnings: Vec<str>) {
-    if layers.len() <= MAX_THREADS { auto_reuse(mut layers); return }
-    let palette: Vec<u32> = []
-    let chosen = Map.new<u32, u32>()
-    let reduced = 0u64
-    for layer in mut layers {
-        let rgb = layer.thread
-        if chosen.lookup(rgb) is .Some(thread) {
-            layer.thread = thread
-            continue
-        }
-        if palette.len() < MAX_THREADS {
-            palette.push(rgb)
-        } else {
-            layer.thread = palette[nearest_rgb(rgb, palette)]
-            reduced += 1
-        }
-        chosen.insert(rgb, layer.thread)
-    }
-    if reduced != 0 {
-        warnings.push("combined ${chosen.len()} colors into 200 threads; $reduced colors use their nearest available RGB")
-    }
-    layers.sort_by { a, b => a.thread.cmp(b.thread) }
-}
-
-priv fn auto_band(mut n: AutoNeedle, c: AutoCloth, layer: AutoLayer, r: Region, rails: [Vec<Point>]) fails { Error } {
+priv fn auto_band(
+    mut n: AutoNeedle,
+    mut router: PathRouter,
+    c: AutoCloth,
+    layer: AutoLayer,
+    r: Region,
+    rails: [Vec<Point>],
+) fails { Error } {
     let AutoLayer { band: b, thread, tonal, .. } = layer
     let width = b.max.x - b.min.x + 2
     let height = b.max.y - b.min.y + 2
@@ -443,19 +278,71 @@ priv fn auto_band(mut n: AutoNeedle, c: AutoCloth, layer: AutoLayer, r: Region, 
         .Vertical => true,
     }
     let automatic = !tonal && r.direction == .Auto
-    let thin = std.num.min(width, height) <= 5
+    // Open the row pitch from 0.2 to 0.4 mm as the thread lightens (0.2 mm reserved
+    // for the deepest shadow band `shade == 0` so mid-dark bands do not over-pack).
+    let shade = b.owner % AUTO_SHADES
+    let pitch = if tonal {
+        if shade == 0 { 2i64 } else if shade <= 3 { 3i64 } else { 4i64 }
+    } else { 3i64 }
+    let thin = automatic && path_band_is_thin(c, b)
+    let track_cfg = PathTrackConfig {
+        vertical,
+        satin: automatic,
+        tonal,
+        allow_long_route: r.direction == .Auto,
+        pitch,
+    }
+    let tracks = if thin { Vec.new<Vec<AutoSpan>>() } else { path_tracks(c, b, track_cfg)? }
     if automatic {
-        if rails.len() == 0 { auto_outline(mut n, c, b, thread)? }
-        for rail in rails {
-            n.start(rail[0], thread)?
-            for p in rail { n.run(p)? }
+        // A satin crossing returns to the same side only every second row.
+        let balance = 0i64
+        for track in tracks {
+            for span in track {
+                let length = span.right - span.left + 1
+                balance += if length <= 45 { length } else { -length }
+            }
+        }
+        if balance > 0 {
+            track_cfg.pitch = 2
+            tracks = path_tracks(c, b, track_cfg)?
+        }
+        let align_anchor = if n.plan.events.is_empty() { b.first } else { n.at }
+        let fill_entry = path_nearest_track_entry(c, b, tracks, vertical, align_anchor)
+        if rails.len() == 0 {
+            let comps = path_band_components(c, b, mut router)
+            let window = path_window(comps.len())
+            for step in 0..comps.len() {
+                let pick = step
+                if !n.plan.events.is_empty() {
+                    let distance = 9223372036854775807i64
+                    for i in step..std.num.min(comps.len(), step + window) {
+                        let (pt, _) = comps[i]
+                        let d = path_dist2(pt, n.at)
+                        if d < distance { distance = d; pick = i }
+                    }
+                }
+                std.slice.rotate(mut comps, step, pick, pick + 1)
+                let (start_pt, cnt) = comps[step]
+                let (pts, closed) = path_component_outline(c, b.owner, start_pt, 4 * cnt)?
+                let mode = if closed {
+                    let align: Option<Point> = if comps.len() == 1 { fill_entry } else { .None }
+                    PathLoopMode.Closed { keep_start: false, align }
+                } else {
+                    PathLoopMode.Open
+                }
+                path_sew_loop(mut n, mut router, c, b, pts, mode, thread)?
+            }
+        } else {
+            for ri in 0..rails.len() {
+                let keep_start = ri == 0 && n.plan.events.is_empty()
+                let align: Option<Point> = if ri + 1 == rails.len() && !keep_start { fill_entry } else { .None }
+                let mode = PathLoopMode.Closed { keep_start, align }
+                path_sew_loop(mut n, mut router, c, b, rails[ri], mode, thread)?
+            }
         }
         if thin { return }
     }
-    // Open the row pitch from 0.2 to 0.4 mm as the thread lightens.
-    let pitch = if tonal { 2 + (b.owner % AUTO_SHADES).to_i64() / 2 } else { 3i64 }
-    let tracks = auto_tracks(c, b, vertical, pitch)?
-    for track in tracks { auto_track(mut n, c, b, track, vertical, automatic, thread)? }
+    path_sew_tracks(mut n, mut router, c, b, tracks, track_cfg, thread)?
 }
 
 /// Choose stitches afresh on a physical grid. The design and its direction
@@ -504,22 +391,23 @@ pub fn plan(design: Design, width_mm: f64) -> Plan fails { Error } {
         if r.color > 16777215 { fail Error { message: "invalid RGB color on region ${patch.index}" } }
         let tonal = patch.tonal()
         for b in move patch.bands {
-            if b.count == 0 { continue }
+            if b.samples.count == 0 { continue }
             work += (b.max.x - b.min.x + 1) * (b.max.y - b.min.y + 1)
             if work > 64000000 { fail Error { message: "too many overlapping detail bounds; simplify the artwork" } }
-            let thread = if tonal { b.color() } else { r.color }
+            let thread = if tonal { b.samples.mean() } else { r.color }
             layers.push(AutoLayer { band: move b, index: patch.index, tonal, thread })
         }
     }
     if layers.is_empty() { fail Error { message: "no sewable detail at width $width_mm mm; try a larger width or check the foreground" } }
     if lost > 8 { n.plan.warnings.push("${lost - 8} more regions too small to sew") }
-    auto_group(mut layers, mut n.plan.warnings)
+    path_order_layers(mut layers, design, mut n.plan.warnings)
+    let router = path_router_new(cloth)
     for layer in layers {
         let r = design.regions[layer.index]
         let rails = if layer.tonal || r.direction != .Auto { Vec.new<Vec<Point>>() } else {
             auto_rails(design, r, xs, ys, cloth, layer.band.owner)
         }
-        auto_band(mut n, cloth, layer, r, rails)?
+        auto_band(mut n, mut router, cloth, layer, r, rails)?
     }
     n.emit(.End)?
     validate_movements(n.plan, 10.0)?
@@ -684,6 +572,28 @@ test "a one-level change in a flat fill does not add a thread stop" {
     for e in result.events { assert !(e is .Change(_)) }
 }
 
+test "a continuous equal-lightness ramp sews its distinct hues on the correct sides" {
+    let d = auto_sample(30, 8)
+    for i in 0..d.samples.len() {
+        let step = std.num.clamp(i % 30, 10u64, 20u64).to_u32() - 10
+        d.samples[i] = (200 - 16 * step) * 65536 + (40 + 8 * step) * 256 + 40
+    }
+    let result = plan(d, 30.0)?
+    let color = result.initial
+    let red = false
+    let green = false
+    for event in result.events {
+        if event is .Change(rgb) { color = rgb }
+        if event is .Sew(p) {
+            let r = color >> 16
+            let g = (color >> 8) & 255
+            if p.x < 80 && r > g + 80 { red = true }
+            if p.x > 220 && g > r + 40 { green = true }
+        }
+    }
+    assert red && green
+}
+
 test "automatic shading uses multiple ordered threads in one editable region" {
     let d = auto_sample(24, 12)
     for i in 0..d.samples.len() { d.samples[i] = (i % 24).to_u32() * 10 * 65793 }
@@ -724,4 +634,249 @@ test "automatic straight underlay follows signed edges and splits long runs" {
         }
     }
     assert closed
+}
+
+test "continuous travel sews a single ring around a hole without internal trims or crossing the hole" {
+    let d = auto_sample(20, 20)
+    for y in 0..20 {
+        for x in 0..20 {
+            let hole = x >= 6 && x < 14 && y >= 6 && y < 14
+            if hole { d.labels[y * 20 + x] = 0 }
+        }
+    }
+    let result = plan(d, 20.0)?
+    let trims = 0u64
+    let jumps = 0u64
+    let p = Point { x: 0, y: 0 }
+    let saw_top = false
+    let saw_bot = false
+    let saw_left = false
+    let saw_right = false
+    for e in result.events {
+        if e == .Trim { trims += 1 }
+        if e is .Jump(q) { jumps += 1; p = q }
+        if e is .Sew(q) {
+            assert p != q
+            let min_x = std.num.min(p.x, q.x)
+            let max_x = std.num.max(p.x, q.x)
+            let min_y = std.num.min(p.y, q.y)
+            let max_y = std.num.max(p.y, q.y)
+            assert max_x <= 60 || min_x >= 140 || max_y <= 60 || min_y >= 140
+            if q.y < 55 { saw_top = true }
+            if q.y > 145 { saw_bot = true }
+            if q.x < 55 { saw_left = true }
+            if q.x > 145 { saw_right = true }
+            p = q
+        }
+    }
+    assert trims == 0 && jumps == 1
+    assert saw_top && saw_bot && saw_left && saw_right
+}
+
+test "diagonal outline simplification collapses staircase micro-stitches without leaving the shape" {
+    let d = auto_sample(60, 60)
+    for y in 0..60 {
+        for x in 0..60 {
+            let diff = x.to_i64() - y.to_i64()
+            if diff < -5 || diff > 5 { d.labels[y * 60 + x] = 0 }
+        }
+    }
+    let result = plan(d, 12.0)?
+    let sews = 0u64
+    let tiny = 0u64
+    let p = Point { x: 0, y: 0 }
+    let saw_start = false
+    let saw_end = false
+    for e in result.events {
+        if e is .Jump(q) { p = q }
+        if e is .Sew(q) {
+            let dx = q.x - p.x
+            let dy = q.y - p.y
+            let d2 = dx * dx + dy * dy
+            assert d2 > 0
+            sews += 1
+            if d2 < 25 { tiny += 1 }
+            assert (q.x - q.y).abs() <= 10
+            if q.x < 20 && q.y < 20 { saw_start = true }
+            if q.x > 100 && q.y > 100 { saw_end = true }
+            p = q
+        }
+    }
+    assert sews > 0 && tiny * 5 < sews
+    assert saw_start && saw_end
+}
+
+test "interleaved wide fill eliminates 0.3 mm edge steps while keeping interior rows horizontal" {
+    let d = auto_sample(20, 20)
+    d.regions[0].direction = .Horizontal
+    let result = plan(d, 20.0)?
+    let tiny = 0u64
+    let sews = 0u64
+    let p = Point { x: 0, y: 0 }
+    let min_y = result.height
+    let max_y = 0i64
+    for e in result.events {
+        if e is .Jump(q) { p = q }
+        if e is .Sew(q) {
+            let dx = q.x - p.x
+            let dy = q.y - p.y
+            let d2 = dx * dx + dy * dy
+            assert d2 > 0
+            if q.x > 2 && q.x < result.width - 2 { assert q.y == p.y }
+            sews += 1
+            if d2 < 25 { tiny += 1 }
+            min_y = std.num.min(min_y, q.y)
+            max_y = std.num.max(max_y, q.y)
+            p = q
+        }
+    }
+    assert sews > 100 && tiny <= 2
+    assert min_y <= 2 && max_y >= result.height - 2
+}
+
+test "noisy tonal gradient preserves ordered shading without trim explosion" {
+    let d = auto_sample(120, 60)
+    for y in 0..60 {
+        for x in 0..120 {
+            let base = (x * 2).to_u32()
+            let noise = if (x * 7 + y * 13) % 17 == 0 { 24u32 } else { 0u32 }
+            let v = std.num.min(255u32, base + noise)
+            d.samples[y * 120 + x] = v * 65793
+        }
+    }
+    let result = plan(d, 30.0)?
+    let color = result.initial
+    let changes = 0u64
+    let trims = 0u64
+    let p = Point { x: 0, y: 0 }
+    for e in result.events {
+        if e == .Trim { trims += 1 }
+        if e is .Jump(q) { p = q }
+        if e is .Change(rgb) {
+            assert rgb > color
+            color = rgb
+            changes += 1
+        }
+        if e is .Sew(q) {
+            assert p != q
+            p = q
+        }
+    }
+    assert changes >= 3 && trims <= 12
+}
+
+test "color grouping and spatial ordering avoid return thread stops and reduce jump travel" {
+    let pixels = Vec.filled<u8>(40 * 20 * 4, 0)
+    for y in 16..19 {
+        for x in 1..39 {
+            let i = (y * 40 + x) * 4
+            pixels[i] = 20; pixels[i + 1] = 20; pixels[i + 2] = 20; pixels[i + 3] = 255
+        }
+    }
+    for s in 0u64..6 {
+        let sx = 2 + s * 6
+        let red = s % 2 == 0
+        for y in 2..6 {
+            for x in sx..(sx + 3) {
+                let i = (y * 40 + x) * 4
+                pixels[i] = if red { 220 } else { 30 }
+                pixels[i + 1] = 30
+                pixels[i + 2] = if red { 30 } else { 220 }
+                pixels[i + 3] = 255
+            }
+        }
+    }
+    let d = trace(Raster { width: 40, height: 20, pixels })?
+    let result = plan(d, 40.0)?
+    let changes = 0u64
+    let p = Point { x: 0, y: 0 }
+    let jump_dist = 0i64
+    for i in 0..result.events.len() {
+        let e = result.events[i]
+        if e is .Change(_) { changes += 1 }
+        if e is .Jump(q) {
+            if i > 0 {
+                assert result.events[i - 1] == .Trim
+                jump_dist += (q.x - p.x).abs() + (q.y - p.y).abs()
+            }
+            p = q
+        }
+        if e is .Sew(q) { p = q }
+    }
+    assert changes == 2 && jump_dist < 1600
+    assert auto_sewn_colors(result).len() == 3
+}
+
+test "open thin running stroke does not retrace itself back to the start" {
+    let d = auto_sample(30, 4)
+    for y in 0..4 {
+        for x in 0..30 {
+            if y != 1 && y != 2 { d.labels[y * 30 + x] = 0 }
+        }
+    }
+    let result = plan(d, 3.0)?
+    let p = Point { x: 0, y: 0 }
+    let sew_steps = 0i64
+    let min_x = result.width
+    let max_x = 0i64
+    for e in result.events {
+        if e is .Jump(q) { p = q; min_x = std.num.min(min_x, q.x); max_x = std.num.max(max_x, q.x) }
+        if e is .Sew(q) {
+            assert p != q
+            sew_steps += (q.x - p.x).abs() + (q.y - p.y).abs()
+            min_x = std.num.min(min_x, q.x)
+            max_x = std.num.max(max_x, q.x)
+            p = q
+        }
+    }
+    assert min_x <= 2 && max_x >= 28
+    assert sew_steps <= 32
+}
+
+test "small similar accents reuse threads without erasing spots or a contrasting highlight" {
+    let pixels: Vec<u8> = []
+    for y in 0..4 {
+        for x in 0..128 {
+            let spot = x / 4
+            let gray = if spot == 31 { 240u8 } else { (spot + 24).to_u8() }
+            pixels.push(gray)
+            pixels.push(gray)
+            pixels.push(gray)
+            pixels.push(if x % 4 != 3 { 255 } else { 0 })
+        }
+    }
+    let d = trace(Raster { width: 128, height: 4, pixels })?
+    let result = plan(d, 32.0)?
+    let colors = auto_sewn_colors(result)
+    assert colors.len() < 12 && colors.contains(0xf0f0f0)
+    assert result.warnings.len() == 1 && result.warnings[0].contains("threads")
+    let spots = Set.new<i64>()
+    for event in result.events {
+        if event is .Sew(p) { spots.insert(p.x / 10) }
+    }
+    assert spots.len() == 32
+}
+
+test "automatic plans are deterministic, float-free, and valid for both PES and DST" {
+    let d = auto_sample(24, 16)
+    for y in 0..16 {
+        for x in 0..24 {
+            if x == 12 { d.labels[y * 24 + x] = 0 }
+            else if x > 12 { d.samples[y * 24 + x] = 0x3366cc }
+        }
+    }
+    let a = plan(d, 24.0)?
+    let b = plan(d, 24.0)?
+    assert a.events.len() == b.events.len()
+    for i in 0..a.events.len() {
+        assert a.events[i] == b.events[i]
+        if i > 0 && a.events[i] is .Jump(_) {
+            assert a.events[i - 1] == .Trim
+        }
+        if a.events[i] == .Trim {
+            assert i + 1 < a.events.len() && a.events[i + 1] is .Jump(_)
+        }
+    }
+    assert (try pes(a)).is_ok()
+    assert (try dst(a)).is_ok()
 }
