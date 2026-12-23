@@ -1,0 +1,21 @@
+namespace magnolia
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let bytes = std.sys.Fs.read(args[1])?
+    if args[0] == "copy" {
+        std.sys.Fs.write(args[2], bytes)?
+        return
+    }
+    let limits = if args[0] == "small" {
+        DecodeLimits { axis: 100, pixels: 8000, scanlines: 32100 }
+    } else { DecodeLimits {} }
+    let raster = try { decode_png(bytes, limits)? } catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln(message)
+            return
+        }
+    }
+    std.sys.Stdio.write_out("${raster.width} ${raster.height}\n")?
+    std.sys.Fs.write(args[2], raster.pixels)?
+}

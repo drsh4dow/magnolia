@@ -1,0 +1,314 @@
+namespace magnolia
+
+@derive(Copy, Eq)
+priv enum PngColor { Gray, RGB, Indexed, GrayAlpha, RGBA }
+
+@derive(Copy)
+priv struct PngGrid { x: u64, y: u64, dx: u64, dy: u64 }
+
+@derive(Copy)
+priv struct PngPass { grid: PngGrid, cols: u64, rows: u64, stride: u64 }
+
+priv struct PngHeader {
+    width: u64
+    height: u64
+    color: PngColor
+    depth: u64
+    channels: u64
+    passes: Vec<PngPass>
+    expected: u64
+}
+
+priv fn png_header(bytes: [u8], limits: DecodeLimits) -> PngHeader fails { Error } {
+    if bytes.len() != 13 { fail Error { message: "Invalid PNG IHDR length" } }
+    let width = std.bytes.load_u32_be(bytes, 0).to_u64()
+    let height = std.bytes.load_u32_be(bytes, 4).to_u64()
+    let ceiling = DecodeLimits {}
+    let axis = std.num.min(limits.axis, ceiling.axis)
+    let pixels = std.num.min(limits.pixels, ceiling.pixels)
+    if width == 0 || height == 0 || width > axis || height > axis || width * height > pixels {
+        fail Error { message: "PNG dimensions ${width}x${height} outside decode limits: 1..$axis per axis, $pixels pixels" }
+    }
+    let depth = bytes[8].to_u64()
+    let (color, channels) = match bytes[9] {
+        0 => (PngColor.Gray, 1u64),
+        2 => (PngColor.RGB, 3u64),
+        3 => (PngColor.Indexed, 1u64),
+        4 => (PngColor.GrayAlpha, 2u64),
+        6 => (PngColor.RGBA, 4u64),
+        _ => fail Error { message: "Invalid PNG color type" }
+    }
+    let valid = match depth {
+        1 | 2 | 4 => color == .Gray || color == .Indexed,
+        8 => true,
+        16 => color != .Indexed,
+        _ => false
+    }
+    if !valid || bytes[10] != 0 || bytes[11] != 0 || bytes[12] > 1 {
+        fail Error { message: "Invalid PNG depth, compression, filter or interlace method" }
+    }
+
+    // Both the inflation budget and row reconstruction use these same pass sizes.
+    let grids: Vec<PngGrid> = if bytes[12] == 0 {
+        [PngGrid { x: 0, y: 0, dx: 1, dy: 1 }]
+    } else {
+        [
+            PngGrid { x: 0, y: 0, dx: 8, dy: 8 },
+            PngGrid { x: 4, y: 0, dx: 8, dy: 8 },
+            PngGrid { x: 0, y: 4, dx: 4, dy: 8 },
+            PngGrid { x: 2, y: 0, dx: 4, dy: 4 },
+            PngGrid { x: 0, y: 2, dx: 2, dy: 4 },
+            PngGrid { x: 1, y: 0, dx: 2, dy: 2 },
+            PngGrid { x: 0, y: 1, dx: 1, dy: 2 }
+        ]
+    }
+    let passes: Vec<PngPass> = []
+    let expected = 0u64
+    for grid in grids {
+        if grid.x >= width || grid.y >= height { continue }
+        let cols = (width - grid.x + grid.dx - 1) / grid.dx
+        let rows = (height - grid.y + grid.dy - 1) / grid.dy
+        let stride = 1 + (cols * channels * depth + 7) / 8
+        expected += rows * stride
+        passes.push(PngPass { grid, cols, rows, stride })
+    }
+    let budget = std.num.min(limits.scanlines, ceiling.scanlines)
+    if expected > budget {
+        fail Error { message: "PNG needs $expected decompressed scanline bytes, limit $budget" }
+    }
+    PngHeader { width, height, color, depth, channels, passes, expected }
+}
+
+@derive(Copy)
+priv struct PngChunk { kind: u32, start: u64, end: u64 }
+
+priv fn png_chunk(data: [u8], at: u64) -> PngChunk fails { Error } {
+    if data.len() - at < 12 { fail Error { message: "Truncated PNG chunk or missing IEND" } }
+    let start = at + 8
+    let end = start + std.bytes.load_u32_be(data, at).to_u64()
+    if end + 4 > data.len() { fail Error { message: "Truncated PNG chunk payload" } }
+    for i in at + 4..start {
+        let letter = data[i]
+        if !(letter >= 65 && letter <= 90 || letter >= 97 && letter <= 122) {
+            fail Error { message: "Invalid PNG chunk name" }
+        }
+    }
+    if std.hash.crc32(data[at + 4..end]) != std.bytes.load_u32_be(data, end) {
+        fail Error { message: "PNG checksum mismatch (chunk CRC at byte $at)" }
+    }
+    PngChunk { kind: std.bytes.load_u32_be(data, at + 4), start, end }
+}
+
+@derive(Copy, Eq)
+priv enum PngPhase { BeforeIDAT, IDAT, AfterIDAT }
+
+priv struct PngPayload {
+    palette: Vec<u8>
+    transparency: Vec<u8>
+    compressed: std.bytes.Bytes
+}
+
+priv fn png_payload(data: [u8], header: PngHeader) -> PngPayload fails { Error } {
+    // Signature, chunk framing and the validated 13-byte IHDR.
+    let at = 33u64
+    let phase = PngPhase.BeforeIDAT
+    let palette: Vec<u8> = []
+    let transparency: Vec<u8> = []
+    let compressed = std.bytes.Bytes.new()
+    while at < data.len() {
+        let chunk = png_chunk(data, at)?
+        at = chunk.end + 4
+        let n = chunk.end - chunk.start
+        if chunk.kind != 0x49444154 && phase == .IDAT { phase = .AfterIDAT }
+        match chunk.kind {
+            0x49444154 => { // IDAT
+                if phase == .AfterIDAT { fail Error { message: "Nonconsecutive PNG IDAT chunks" } }
+                if header.color == .Indexed && palette.is_empty() {
+                    fail Error { message: "Missing PNG palette before IDAT" }
+                }
+                phase = .IDAT
+                compressed.push_bytes(data[chunk.start..chunk.end])
+            },
+            0x504c5445 => { // PLTE
+                if phase != .BeforeIDAT || !palette.is_empty() || !transparency.is_empty()
+                    || header.color == .Gray || header.color == .GrayAlpha
+                    || n == 0 || n > 768 || n % 3 != 0
+                    || (header.color == .Indexed && n / 3 > (1u64 << header.depth)) {
+                    fail Error { message: "Invalid PNG palette or chunk order" }
+                }
+                for i in chunk.start..chunk.end { palette.push(data[i]) }
+            },
+            0x74524e53 => { // tRNS
+                let valid = match header.color {
+                    .Indexed => n > 0 && n <= palette.len() / 3,
+                    .Gray => n == 2,
+                    .RGB => n == 6,
+                    .GrayAlpha | .RGBA => false
+                }
+                if phase != .BeforeIDAT || !transparency.is_empty() || !valid {
+                    fail Error { message: "Invalid PNG transparency table or chunk order" }
+                }
+                for i in chunk.start..chunk.end { transparency.push(data[i]) }
+            },
+            0x49454e44 => { // IEND
+                if n != 0 || at != data.len() || phase == .BeforeIDAT {
+                    fail Error { message: "Invalid PNG end or missing IDAT" }
+                }
+                return PngPayload { palette, transparency, compressed }
+            },
+            _ => {
+                if (chunk.kind & 0x20000000) == 0 {
+                    fail Error { message: "Unknown or misplaced critical PNG chunk" }
+                }
+            }
+        }
+    }
+    fail Error { message: "Truncated PNG: missing IEND" }
+}
+
+priv fn png_inflate(input: [u8], expected: u64) -> Vec<u8> fails { Error } {
+    let options = std.compress.deflate.Options { max_out: expected, size_hint: expected }
+    let raw = try { std.compress.deflate.inflate_zlib(input, options)? } catch {
+        std.compress.deflate.Error.ChecksumMismatch => fail Error { message: "PNG zlib checksum mismatch" },
+        std.compress.deflate.Error.OutputTooLarge => fail Error { message: "PNG expansion exceeds expected $expected scanline bytes" },
+        std.compress.deflate.Error.BlockLimit => fail Error { message: "PNG exceeds DEFLATE block limit" },
+        std.compress.deflate.Error.Truncated => fail Error { message: "Truncated PNG zlib stream" },
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.UnsupportedDictionary => fail Error { message: "Invalid PNG zlib stream" }
+    }
+    if raw.len() != expected { fail Error { message: "Truncated PNG scanlines" } }
+    raw
+}
+
+priv fn png_paeth(left: u64, above: u64, corner: u64) -> u64 {
+    let a = above.to_i64() - corner.to_i64()
+    let b = left.to_i64() - corner.to_i64()
+    let pa = if a < 0 { -a } else { a }
+    let pb = if b < 0 { -b } else { b }
+    let pc = if a + b < 0 { -(a + b) } else { a + b }
+    if pa <= pb && pa <= pc { left } else if pb <= pc { above } else { corner }
+}
+
+priv fn png_unfilter(mut raw: Vec<u8>, at: u64, stride: u64, first: bool, bpp: u64) fails { Error } {
+    let filter = raw[at]
+    if filter == 0 { return }
+    if filter > 4 { fail Error { message: "Invalid PNG scanline filter" } }
+    for i in at + 1..at + stride {
+        let has_left = i > at + bpp
+        let left = if has_left { raw[i - bpp].to_u64() } else { 0u64 }
+        let above = if first { 0u64 } else { raw[i - stride].to_u64() }
+        let predictor = match filter {
+            1 => left,
+            2 => above,
+            3 => (left + above) / 2,
+            _ => {
+                let corner = if first || !has_left { 0u64 } else { raw[i - stride - bpp].to_u64() }
+                png_paeth(left, above, corner)
+            }
+        }
+        raw[i] = ((raw[i].to_u64() + predictor) & 255).to_u8()
+    }
+}
+
+priv fn png_sample(row: [u8], depth: u64, index: u64) -> u64 {
+    if depth == 16 { return std.bytes.load_u16_be(row, index * 2).to_u64() }
+    if depth == 8 { return row[index].to_u64() }
+    let bit = index * depth
+    (row[bit / 8].to_u64() >> (8 - depth - bit % 8)) & ((1u64 << depth) - 1)
+}
+
+priv fn png_scale(sample: u64, depth: u64) -> u8 {
+    if depth == 8 { return sample.to_u8() }
+    let maximum = (1u64 << depth) - 1
+    ((sample * 255 + maximum / 2) / maximum).to_u8()
+}
+
+priv fn png_row(
+    row: [u8], header: PngHeader, payload: PngPayload, pass: PngPass, y: u64, mut pixels: Vec<u8>
+) fails { Error } {
+    let depth = header.depth
+    let trns = payload.transparency.view_of()
+    for col in 0..pass.cols {
+        let at = (y * header.width + pass.grid.x + col * pass.grid.dx) * 4
+        let index = col * header.channels
+        let first = png_sample(row, depth, index)
+        let alpha = 255u8
+        match header.color {
+            .Indexed => {
+                if first >= payload.palette.len() / 3 { fail Error { message: "PNG palette index out of range" } }
+                pixels[at] = payload.palette[first * 3]
+                pixels[at + 1] = payload.palette[first * 3 + 1]
+                pixels[at + 2] = payload.palette[first * 3 + 2]
+                if first < trns.len() { alpha = trns[first] }
+            },
+            .Gray | .GrayAlpha => {
+                let gray = png_scale(first, depth)
+                pixels[at] = gray
+                pixels[at + 1] = gray
+                pixels[at + 2] = gray
+                if header.color == .GrayAlpha {
+                    alpha = png_scale(png_sample(row, depth, index + 1), depth)
+                } else if trns.len() == 2 && first == std.bytes.load_u16_be(trns, 0).to_u64() {
+                    alpha = 0
+                }
+            },
+            .RGB | .RGBA => {
+                let green = png_sample(row, depth, index + 1)
+                let blue = png_sample(row, depth, index + 2)
+                pixels[at] = png_scale(first, depth)
+                pixels[at + 1] = png_scale(green, depth)
+                pixels[at + 2] = png_scale(blue, depth)
+                if header.color == .RGBA {
+                    alpha = png_scale(png_sample(row, depth, index + 3), depth)
+                } else if trns.len() == 6 && first == std.bytes.load_u16_be(trns, 0).to_u64()
+                    && green == std.bytes.load_u16_be(trns, 2).to_u64()
+                    && blue == std.bytes.load_u16_be(trns, 4).to_u64() {
+                    alpha = 0
+                }
+            }
+        }
+        pixels[at + 3] = alpha
+    }
+}
+
+/// Decode the stored PNG samples into straight-alpha RGBA8 without color correction.
+pub fn decode_png(data: [u8], limits: DecodeLimits) -> Raster fails { Error } {
+    if data.len() > 67108864 { fail Error { message: "PNG input exceeds 64 MiB" } }
+    if data.len() < 8 { fail Error { message: "Truncated PNG signature" } }
+    if std.bytes.load_u64_be(data, 0) != 0x89504e470d0a1a0a {
+        fail Error { message: "Invalid PNG signature" }
+    }
+    let first = png_chunk(data, 8)?
+    if first.kind != 0x49484452 { fail Error { message: "Expected PNG IHDR first" } }
+    let header = png_header(data[first.start..first.end], limits)?
+    let payload = png_payload(data, header)?
+    let raw = png_inflate(payload.compressed, header.expected)?
+    let pixels: Vec<u8> = []
+    pixels.resize_u8(header.width * header.height * 4, 0)
+    let at = 0u64
+    let bpp = (header.channels * header.depth + 7) / 8
+    for pass in header.passes {
+        for r in 0..pass.rows {
+            png_unfilter(mut raw, at, pass.stride, r == 0, bpp)?
+            let y = pass.grid.y + r * pass.grid.dy
+            png_row(raw.view_of()[at + 1..at + pass.stride], header, payload, pass, y, mut pixels)?
+            at += pass.stride
+        }
+    }
+    Raster { width: header.width, height: header.height, pixels }
+}
+
+test "PNG rounds RGBA16 samples instead of stripping the low byte" {
+    // PyPNG: 1x1 RGBA16, samples 129, 255, 65280, 65406.
+    let data: Vec<u8> = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+        0, 0, 0, 1, 0, 0, 0, 1, 16, 6, 0, 0, 0, 79, 133, 24,
+        202, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 96, 104, 100, 248,
+        255, 159, 225, 127, 29, 0, 15, 3, 3, 253, 209, 175, 154, 172, 0, 0,
+        0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+    ]
+    let raster = decode_png(data, DecodeLimits {})?
+    let expected: Vec<u8> = [1, 1, 254, 254]
+    assert raster.pixels == expected
+    data[29] = 0
+    assert (try decode_png(data, DecodeLimits {})).is_err()
+}
