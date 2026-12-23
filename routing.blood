@@ -134,8 +134,6 @@ priv fn path_point_of(stride: u64, idx: u64) -> Point {
     Point { x: (idx % stride).to_i64(), y: (idx / stride).to_i64() }
 }
 
-// String-pull a 4-connected grid path into minimal straight segments strictly
-// inside the allowed mask (and boundary-adjacent when `edge_only` is true).
 priv fn path_smooth(c: AutoCloth, owner: u32, same_owner: bool, edge_only: bool, raw: [Point]) -> Vec<Point> {
     let out: Vec<Point> = []
     if raw.len() <= 1 { return out }
@@ -363,9 +361,6 @@ fn path_component_outline(c: AutoCloth, owner: u32, start: Point, max_steps: u64
     (simp, true)
 }
 
-// Rotation-invariant thinness check: returns true when no point in the band
-// sits at Manhattan distance >= 2 from the band's boundary (equivalent to
-// <= 4 cloth steps = <= 0.5 mm thick along any angle, straight or curved).
 fn path_band_is_thin(c: AutoCloth, b: AutoBand) -> bool {
     let width = b.max.x - b.min.x + 2
     let height = b.max.y - b.min.y + 2

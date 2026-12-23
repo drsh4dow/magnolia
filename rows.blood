@@ -64,7 +64,6 @@ fn path_tracks(c: AutoCloth, b: AutoBand, cfg: PathTrackConfig) -> Vec<Vec<AutoS
                 if prev_used[pi] { continue }
                 let ps = previous[pi]
                 if ps.left <= span.right && ps.right >= span.left {
-                    // Break track at sudden > 3.0 mm hole ledges so each arm schedules cleanly.
                     if (span.left - ps.left).abs() > 30 || (span.right - ps.right).abs() > 30 {
                         continue
                     }
@@ -326,11 +325,6 @@ priv fn path_sew_track_oriented(
 ) fails { Error } {
     let spans = raw_spans.to_vec()
     if rev { spans.reverse() }
-    // Keep wide fills cohesive (do not chop off tiny 1-3 row tapered caps at the
-    // poles of a circle into separate satin sub-runs that strand the needle across
-    // the shape after a 2-pass fill). Split fill runs at large (> 3.0 mm) sudden
-    // horizontal ledges so 2-pass fills finish one side of a hole cleanly before
-    // hugging the rim to the other side.
     let is_zig = Vec.filled<bool>(spans.len(), false)
     if cfg.satin {
         let k = 0u64
@@ -376,8 +370,6 @@ priv fn path_sew_track_oriented(
     }
 }
 
-// Pick the best entry orientation (forward/reverse x left/right) of a track
-// relative to `from`.
 priv fn path_track_best_entry(
     c: AutoCloth,
     b: AutoBand,
@@ -453,8 +445,6 @@ fn path_sew_tracks(
     }
 }
 
-// Choose the best track entry point nearest to `anchor` so an outline loop can
-// start and finish right where the fill begins (zero cross-interior slash).
 fn path_nearest_track_entry(c: AutoCloth, b: AutoBand, tracks: [Vec<AutoSpan>], vertical: bool, anchor: Point) -> Option<Point> {
     if tracks.is_empty() { return .None }
     let best_d = 9223372036854775807i64
@@ -475,9 +465,6 @@ enum PathLoopMode {
     Closed { keep_start: bool, align: Option<Point> }
 }
 
-// Sew a closed loop or open simplified polyline with optional rotation to the
-// vertex nearest to `align` (e.g. the upcoming fill entry or `n.at`) and
-// continuous boundary entry when already inside the region.
 fn path_sew_loop(
     mut n: AutoNeedle,
     mut router: PathRouter,

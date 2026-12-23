@@ -23,8 +23,6 @@ priv fn path_layer_center(b: AutoBand) -> Point {
     Point { x: (b.min.x + b.max.x) / 2, y: (b.min.y + b.max.y) / 2 }
 }
 
-// Alternate 3.2 mm strips for long queues. Only a fixed window is compared
-// or rotated on each selection, even if all entries fall in the same strip.
 const PATH_EXACT: u64 = 512
 
 fn path_window(count: u64) -> u64 {

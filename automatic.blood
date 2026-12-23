@@ -171,7 +171,6 @@ fn AutoNeedle.sew(mut n: AutoNeedle, p: Point) fails { Error } {
     n.at = p
 }
 
-// Subdivide straight runs by Euclidean length (<= 3.0 mm per stitch).
 fn AutoNeedle.run(mut n: AutoNeedle, p: Point) fails { Error } {
     let start = n.at
     if start == p { return }
@@ -627,7 +626,6 @@ test "continuous travel sews a single ring around a hole without internal trims 
         if e is .Jump(q) { jumps += 1; p = q }
         if e is .Sew(q) {
             assert p != q
-            // Hole spans [60..140] x [60..140] in 0.1 mm steps.
             let min_x = std.num.min(p.x, q.x)
             let max_x = std.num.max(p.x, q.x)
             let min_y = std.num.min(p.y, q.y)
@@ -667,7 +665,6 @@ test "diagonal outline simplification collapses staircase micro-stitches without
             assert d2 > 0
             sews += 1
             if d2 < 25 { tiny += 1 }
-            // Band lies within |x - y| <= 10 grid steps (5 px * 2 steps/px).
             assert (q.x - q.y).abs() <= 10
             if q.x < 20 && q.y < 20 { saw_start = true }
             if q.x > 100 && q.y > 100 { saw_end = true }
@@ -738,16 +735,13 @@ test "noisy tonal gradient preserves ordered shading without trim explosion" {
 }
 
 test "color grouping and spatial ordering avoid return thread stops and reduce jump travel" {
-    // Build a 40x20 canvas with a large spanning region plus interleaved spots of two colors.
     let pixels = Vec.filled<u8>(40 * 20 * 4, 0)
-    // Large dark border bar at bottom spanning full width (blocks naive bbox-based reuse).
     for y in 16..19 {
         for x in 1..39 {
             let i = (y * 40 + x) * 4
             pixels[i] = 20; pixels[i + 1] = 20; pixels[i + 2] = 20; pixels[i + 3] = 255
         }
     }
-    // Six spots above the bar alternating red and blue across X.
     for s in 0u64..6 {
         let sx = 2 + s * 6
         let red = s % 2 == 0
@@ -778,7 +772,6 @@ test "color grouping and spatial ordering avoid return thread stops and reduce j
         }
         if e is .Sew(q) { p = q }
     }
-    // Exactly 3 distinct colors => 2 changes (no return stops) and bounded local jumps.
     assert changes == 2 && jump_dist < 1600
     assert auto_sewn_colors(result).len() == 3
 }
