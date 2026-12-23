@@ -545,6 +545,23 @@ def automatic_size(binary, folder):
     print("Automatic width fits the portrait, increases for fine detail and replays exactly")
 
 
+def check_example(binary, folder):
+    base = ROOT / "examples" / "sunbird"
+    for fmt in ("pes", "dst"):
+        name = f"sunbird.{fmt}"
+        invoke(binary, base / "sunbird.png", 80, folder / name)
+        assert (folder / name).read_bytes() == (base / name).read_bytes(), name
+        if fmt == "dst":
+            assert sidecar(folder / name).read_bytes() == sidecar(base / name).read_bytes()
+    stream = decode(base / "sunbird.pes")
+    compare(base / "sunbird.dst", *stream)
+    preview = render((1200, 1600), stream)
+    rgb = np.stack([(preview >> shift) & 255 for shift in (16, 8, 0)], axis=2)
+    with Image.open(base / "preview.png") as saved:
+        assert np.array_equal(rgb, np.asarray(saved.convert("RGB")))
+    print("The example files and decoded stitch preview match this executable")
+
+
 def invalid(binary, folder):
     good = ART / "flower.png"
     data = good.read_bytes()
@@ -634,6 +651,7 @@ def main():
         samples(run, folder)
         shaded_ring(run, folder)
         automatic_size(binary, folder)
+        check_example(binary, folder)
         invalid(binary, folder)
 
 

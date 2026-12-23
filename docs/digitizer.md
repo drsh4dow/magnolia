@@ -1,29 +1,24 @@
-# Proposed specification for automatic embroidery digitizing
+# Automatic embroidery digitizing
 
-## Problem Statement
+Magnolia converts a PNG into a stitch file without manual tracing or a mode flag. The output extension selects PES or DST. DST also gets a list of threads in sewing order.
 
-An embroiderer has a PNG and knows the width they want. They need a stitch file without tracing the image, choosing a mode, or cleaning up the result. Magnolia prints a greeting instead. The embroiderer still has to digitize the artwork elsewhere.
+```sh
+magnolia digitize flower.png -o flower.pes
+magnolia digitize flower.png --width 80mm -o flower.dst
+```
 
-Reproduced with Blood 0.0.19 on the initial package. From a clean package directory, create a transparent ring and bar with ImageMagick and run:
+Width includes the entire canvas. With no supplied width, count horizontal and vertical runs of a single region or enclosed gap that would be at most 1 mm thick on an 80 mm long side. Each canvas length of these runs adds 40 mm to the suggested long side, up to 140 mm. For extreme aspect ratios, aim for at least 0.3 mm on the short side without exceeding 200 mm. The CLI prints the selected width. Repeating it explicitly must reproduce the same files.
+
+To check the command with a transparent ring and bar:
 
 ```sh
 magick -size 200x100 xc:none -fill black -draw 'rectangle 10,20 69,29 rectangle 10,70 69,79 rectangle 10,30 19,69 rectangle 60,30 69,69 rectangle 73,20 82,79' ring.png
 blood run -- digitize ring.png --width 60mm -o ring.pes
 ```
 
-The program printed `hello from magnolia` and created no `ring.pes`. The existing test checks the greeting.
-
-## Solution
-
-```sh
-magnolia digitize flower.png --width 80mm -o flower.pes
-```
-
-Give Magnolia a PNG, the physical width of the whole canvas in millimeters, and an output path. The extension selects PES or DST. Magnolia chooses how to sew each part of the image, reports details it cannot preserve at that scale, and writes the file. DST also gets a list of threads in sewing order. Neither conversion nor file verification needs a machine.
-
 ## User Stories
 
-1. As an embroiderer, I want one command for arbitrary PNG artwork, so that I can skip manual tracing.
+1. As an embroiderer, I want to convert a PNG without choosing a size or tracing it by hand.
 2. As an illustrator, I want outlines and shading in the same design, so that I need no image-wide mode.
 3. As an embroiderer, I want the canvas width to include margins, so that I can place related designs consistently.
 4. As an illustrator, I want transparent space left bare, so that the fabric shows through holes and gaps.
@@ -41,6 +36,8 @@ Give Magnolia a PNG, the physical width of the whole canvas in millimeters, and 
 ## Acceptance criteria
 
 - [ ] **The original command produces a PES file.** Check: repeat the recipe above. Expect exit zero and an independently readable, nonempty PES at the requested path. Its sewn paths form a continuous ring and a separate bar. No sewn segment, including underlay, crosses the hole or joins the bar to the ring.
+- [ ] **Size can be automatic.** Check both formats on a portrait canvas. Thinner marks at the same aspect ratio should increase the suggested width. Replaying the printed argument must yield identical files, including the thread list.
+- [ ] **Machine travel stays bounded on a noisy gradient.** Check the synthetic shaded ring in `tools/acceptance.py` at 80 mm. Keep its hole, separate bar and ordered shading. Require fewer than 190 trims, less than 1,500 mm of jump travel and fewer than 1,300 stitches under 0.5 mm. Every jump after the first must follow a trim.
 - [ ] **Width includes transparent margins.** Check: plan the same PNG at 60 and 30 mm. The canvases measure 60 by 30 and 30 by 15 mm. The design's left margin measures 3 and 1.5 mm. The hole measures 12 and 6 mm across. The gap measures 0.9 and 0.45 mm. Both decoded results keep the hole and gap open. Double every pixel in each dimension and repeat at 60 mm. The physical outlines stay in place within one 0.1 mm grid step.
 - [ ] **PNG variants retain their pixels.** Check: decode reference indexed, grayscale, grayscale with alpha, RGB, and RGBA images. Include transparency tables, partial alpha, interlacing, and 16-bit samples. Match dimensions and every straight-alpha RGBA8 sample from an independent decoder. Expand palettes and transparency first. Scale each sample to 0 through 255 by its source maximum, rounding to nearest. Compare stored colors without gamma or profile transforms. Write and reread a binary fixture containing every byte value in order. Expect exact equality.
 - [ ] **Background removal preserves the foreground.** Check: compare two transparent rings that differ only in hidden RGB. Expect identical plans. On an opaque white canvas with a black disk and an enclosed white dot, the border stays bare and the dot gets stitches. On a transparent 100 by 100 canvas, center a 40 by 40 black square with a one-pixel black fringe at alpha 128. At 50 mm, expect the design's fringe sample over white to be RGB 127, 127, 127, with no extra black contour around the square.
@@ -61,14 +58,14 @@ Support arbitrary PNG artwork within documented resource and format limits. Reje
 ## Implementation Decisions
 
 - **Ownership.** The shell validates arguments, reads bytes, selects the extension, and writes results. The builder owns public Blood names, types, and signatures. Expose selection by interior point or an equivalent way to identify and edit the selected region. Pure Blood operations decode bytes to a raster, trace a raster to an editable design, plan a design at a width, and encode that same plan as PES bytes or a DST pair. A direct raster-to-stitches pass could rerun at a new width but would lose an edited boundary or direction.
-- **Geometry.** Keep source canvas dimensions, shared pixel-edge boundaries, outer loops, holes, local color samples, and edits in the design. Measure right and down from the top left. Convert both axes with the same ratio of requested width to canvas pixels. Derive paths, satin columns, fill regions, and tonal layers in millimeters at each size. Never resize finished stitches.
-- **Background and shading.** Zero alpha means bare space. Blend partial coverage over the inferred background in stored RGB values, with white as the fallback. On opaque artwork remove only a uniform, border-connected background. Report an ambiguous background choice on stderr with the affected area and chosen color. Select run, satin, fill, and tonal treatment locally. Vary thread coverage across gradients while keeping sharp details separate. Choose direction, spacing, underlay, compensation, overlap, order, and travel automatically. Limit compensation at gaps and check entire sewn segments after rounding.
+- **Geometry.** Keep the traced canvas dimensions, shared pixel-edge boundaries, outer loops, holes, local color samples, and edits in the design. The [PNG limits](png.md) define when resampling precedes tracing. Measure right and down from the top left. Convert both axes with the same ratio of requested width to canvas pixels. Derive paths, satin columns, fill regions, and tonal layers in millimeters at each size. Never resize finished stitches.
+- **Background and shading.** Zero alpha means bare space. Blend partial coverage over the inferred background in stored RGB values, with white as the fallback. On opaque artwork remove only border-connected pixels close to a consistent matte. Use a fixed reference color to avoid following a gradual change across the subject. On artwork with alpha of at least 128 somewhere, remove exterior haze at alpha 12 or less. Report an ambiguous background choice on stderr with the affected area and chosen color. Select run, satin, fill, and tonal treatment locally. Vary thread coverage across gradients while keeping sharp details separate. Choose direction, spacing, underlay, compensation, overlap, order, and travel automatically. Limit compensation at gaps and check entire sewn segments after rounding.
 - **Events.** The plan names the initial thread separately. It orders sew and jump endpoints, trims, thread changes, and a final end. Preserve repeated threads, coincident needle penetrations, and the position of every stop. The planner rounds absolute endpoints once to integer tenths of a millimeter, nearest with ties away from zero. Compute deltas afterward. A writer may split a jump only if the records preserve the travel path and cannot create or conceal a trim. Otherwise reject that encoding.
 - **Format evidence.** Document candidate PES versions and mappings. Select a default only after independent versioned fixtures establish the layout, palette, units, axes, origin, limits, and command semantics. Establish the same evidence for the supported DST conventions, including how to distinguish long travel from a trim. Keep thread choices in the plan. Writers must not merge blocks or silently substitute colors.
 
 ## Testing Decisions
 
-The greeting test is the package's only precedent. Prefer a real CLI conversion followed by independent file decoding. Use the public Blood interface for pixel checks, edits, constraints, and exact plans that an image cannot reliably induce.
+Run real CLI conversions followed by independent file decoding. Use the public Blood interface for pixel checks, edits, constraints, and exact plans that an image cannot reliably induce.
 
 The builder supplies the missing fixtures as part of each outcome. Start with the package entry and greeting test. Probe Blood's binary I/O and audit any decoder dependency before relying on it. Choose independent readers that share no writer logic. Check their results against hand-traced files before selecting the default PES version or DST convention. Record the reader versions, reference files, expected thread values, and command traces with those tests. A profile must pass the positive multicolor witness. Rejection alone cannot qualify a writer.
 
@@ -92,9 +89,7 @@ Inspect raw records for movement limits and trim markers before normalizing axes
 - Machine profiles, hoop or fabric selection, mandatory sew-outs, and claims of universal machine compatibility.
 - Hatch access, captures, competitive scoring, and any dependency on a trial.
 
-## Open decisions
-
-None for the proposed workflow. The builder must verify the default PES version and supported trim conventions with fixtures before claiming support.
+The [PES](pes.md) and [DST](dst.md) guides document the selected profiles and trim conventions.
 
 ## Further Notes
 
