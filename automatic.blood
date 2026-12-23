@@ -563,6 +563,28 @@ test "a one-level change in a flat fill does not add a thread stop" {
     for e in result.events { assert !(e is .Change(_)) }
 }
 
+test "a continuous equal-lightness ramp sews its distinct hues on the correct sides" {
+    let d = auto_sample(30, 8)
+    for i in 0..d.samples.len() {
+        let step = std.num.clamp(i % 30, 10u64, 20u64).to_u32() - 10
+        d.samples[i] = (200 - 16 * step) * 65536 + (40 + 8 * step) * 256 + 40
+    }
+    let result = plan(d, 30.0)?
+    let color = result.initial
+    let red = false
+    let green = false
+    for event in result.events {
+        if event is .Change(rgb) { color = rgb }
+        if event is .Sew(p) {
+            let r = color >> 16
+            let g = (color >> 8) & 255
+            if p.x < 80 && r > g + 80 { red = true }
+            if p.x > 220 && g > r + 40 { green = true }
+        }
+    }
+    assert red && green
+}
+
 test "automatic shading uses multiple ordered threads in one editable region" {
     let d = auto_sample(24, 12)
     for i in 0..d.samples.len() { d.samples[i] = (i % 24).to_u32() * 10 * 65793 }
