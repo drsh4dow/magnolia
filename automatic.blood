@@ -85,6 +85,11 @@ priv struct AutoPatch {
     bands: Vec<AutoBand>
 }
 
+priv fn AutoPatch.tonal(p: AutoPatch) -> bool {
+    // A one-level variation in all three channels changes weighted luma by ten.
+    p.high - p.low > 10
+}
+
 priv fn auto_light(color: u32) -> u32 {
     // Approximate luma keeps red-to-green ramps distinct even at equal RGB sums.
     3 * (color / 65536) + 6 * (color / 256 % 256) + color % 256
@@ -114,7 +119,9 @@ priv fn auto_cloth(d: Design, xs: AutoAxis, ys: AutoAxis, mut patches: Vec<AutoP
             let k = id.to_u64() - 1
             let color = d.samples[below + right]
             let spread = patches[k].high - patches[k].low
-            let shade = (auto_light(color) - patches[k].low) * AUTO_SHADES / (spread + 1)
+            let shade = if patches[k].tonal() {
+                (auto_light(color) - patches[k].low) * AUTO_SHADES / (spread + 1)
+            } else { 0u32 }
             let p = Point { x: x.to_i64(), y: y.to_i64() }
             let owner = id * AUTO_SHADES + shade
             owners[y * stride + x] = owner
@@ -249,6 +256,7 @@ priv fn auto_rails(d: Design, r: Region, xs: AutoAxis, ys: AutoAxis, c: AutoClot
 priv fn auto_outline(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, thread: u32) fails { Error } {
     let p = b.first
     let heading = 0u64
+    let first_heading = 0u64
     n.start(p, thread)?
     for i in 0..=4 * b.count {
         let next = (heading + 3) % 4
@@ -261,13 +269,15 @@ priv fn auto_outline(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, thread: u32) 
             n.sew(p)?
             return
         }
-        if heading != next { n.run(p)? }
-        heading = next
-        p = auto_step(p, heading)
-        if p == b.first {
+        if i == 0 {
+            first_heading = next
+        } else if p == b.first && next == first_heading {
             n.run(p)?
             return
         }
+        if heading != next { n.run(p)? }
+        heading = next
+        p = auto_step(p, heading)
     }
     fail Error { message: "cannot close a rounded outline; try a larger width" }
 }
@@ -457,7 +467,7 @@ pub fn plan(design: Design, width_mm: f64) -> Plan fails { Error } {
             continue
         }
         if r.color > 16777215 { fail Error { message: "invalid RGB color on region ${patch.index}" } }
-        let tonal = patch.high != patch.low
+        let tonal = patch.tonal()
         for b in move patch.bands {
             if b.count == 0 { continue }
             work += (b.max.x - b.min.x + 1) * (b.max.y - b.min.y + 1)
@@ -570,6 +580,23 @@ test "automatic planning diagnoses a collapsed gap only at the affected width" {
     let wide = plan(d, 50.0)?
     assert wide.warnings.len() == 1
     for w in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN, 201.0] { assert (try plan(d, w)).is_err() }
+}
+
+test "a thin right angle keeps both arms of its running stitch" {
+    let d = auto_sample(5, 20)
+    for y in 2..20 {
+        for x in 2..5 { d.labels[y * 5 + x] = 0 }
+    }
+    let result = plan(d, 0.5)?
+    assert result.events.contains(.Sew(Point { x: 4, y: 1 }))
+    assert result.events.contains(.Sew(Point { x: 1, y: 19 }))
+}
+
+test "a one-level change in a flat fill does not add a thread stop" {
+    let d = auto_sample(20, 20)
+    d.samples[210] = 0x010101
+    let result = plan(d, 20.0)?
+    for e in result.events { assert !(e is .Change(_)) }
 }
 
 test "automatic shading uses multiple ordered threads in one editable region" {
