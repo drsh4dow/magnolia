@@ -88,8 +88,8 @@ priv fn path_palette(mut layers: Vec<AutoLayer>, design: Design, mut warnings: V
     let protected = Set.new<u32>()
     for layer in layers {
         let rgb = layer.thread
-        coverage.insert(rgb, (coverage.lookup(rgb) ?? 0) + layer.band.count)
-        if (layer.tonal && layer.band.count >= 100) || design.regions[layer.index].direction != .Auto { protected.insert(rgb) }
+        coverage.insert(rgb, (coverage.lookup(rgb) ?? 0) + layer.band.samples.count)
+        if (layer.tonal && layer.band.samples.count >= 100) || design.regions[layer.index].direction != .Auto { protected.insert(rgb) }
     }
     let colors = [layer.thread for layer in layers]
     colors.sort_by { a, b => (coverage.lookup(b) ?? 0).cmp(coverage.lookup(a) ?? 0) }
@@ -128,7 +128,7 @@ priv fn path_order_layers(mut layers: Vec<AutoLayer>, design: Design, mut warnin
             g
         }
         groups[gid].items.push(i)
-        groups[gid].total_area = groups[gid].total_area + layers[i].band.count
+        groups[gid].total_area = groups[gid].total_area + layers[i].band.samples.count
         let rarea = design.regions[layers[i].index].area
         if rarea > groups[gid].max_region_area { groups[gid].max_region_area = rarea }
     }

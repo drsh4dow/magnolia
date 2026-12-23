@@ -1,5 +1,53 @@
 namespace magnolia
 
+// A chain of small color changes can join unrelated hues in one region.
+// If chroma varies widely, spend the same six bands on separated RGB
+// samples instead of averaging everything at the same lightness.
+priv fn path_hues(samples: [u32]) -> Vec<u32> {
+    if samples.len() < 64 { return [] }
+    let separation = 48 * 48i64
+    let palette: Vec<u32> = [samples[0]]
+    while palette.len() < AUTO_SHADES.to_u64() {
+        let farthest = 0u32
+        let best = 0i64
+        for rgb in samples {
+            let nearest = palette[nearest_rgb(rgb, palette)]
+            let distance = rgb_distance(rgb, nearest)
+            if distance > best {
+                farthest = rgb
+                best = distance
+            }
+        }
+        if best <= separation { break }
+        palette.push(farthest)
+    }
+    if palette.len() < 2 { return [] }
+    // Refine the seeds toward common colors without an open-ended search.
+    for pass in 0..3 {
+        let sums = [ToneSum {} for _ in 0..palette.len()]
+        for rgb in samples {
+            sums[nearest_rgb(rgb, palette)].add(rgb)
+        }
+        for i in 0..palette.len() {
+            if sums[i].count > 0 { palette[i] = sums[i].mean() }
+        }
+    }
+    // Keep the luma ramp unless two distinct hues still fit within a
+    // single full-range band after refinement.
+    let band = (2550 / AUTO_SHADES).to_i64()
+    let mixed = false
+    for a in palette {
+        for b in palette {
+            if (auto_light(a).to_i64() - auto_light(b).to_i64()).abs() < band && rgb_distance(a, b) > 4 * separation {
+                mixed = true
+            }
+        }
+    }
+    if !mixed { return [] }
+    palette.sort_by { a, b => auto_light(a).cmp(auto_light(b)) }
+    palette
+}
+
 // Estimate tonal range on surviving needle positions, then remove isolated
 // shade noise without crossing region edges or changing the foreground mask.
 fn path_assign_tonal(
@@ -21,11 +69,17 @@ fn path_assign_tonal(
             let id = c.owners[idx] / AUTO_SHADES
             if id == 0 { continue }
             let k = id.to_u64() - 1
-            counts[k] = counts[k] + 1
-            let light = auto_light(d.samples[sy + xs.source[x]])
+            let rgb = d.samples[sy + xs.source[x]]
+            patches[k].palette.push(rgb)
+            let light = auto_light(rgb)
             patches[k].low = std.num.min(patches[k].low, light)
             patches[k].high = std.num.max(patches[k].high, light)
         }
+    }
+    for k in 0..patches.len() {
+        let samples = std.mem.take(mut patches[k].palette)
+        counts[k] = samples.len()
+        patches[k].palette = path_hues(samples)
     }
     // Pass 2: assign shades using 3x3 within-region luma average for large tonal regions,
     // scaling the number of tonal bands with the region's actual luma spread so mild
@@ -40,7 +94,10 @@ fn path_assign_tonal(
             if id == 0 { continue }
             let k = id.to_u64() - 1
             let shade = 0u32
-            if patches[k].tonal() {
+            if !patches[k].palette.is_empty() {
+                has_large_tonal = true
+                shade = nearest_rgb(d.samples[sy + xs.source[x]], patches[k].palette).to_u32()
+            } else if patches[k].tonal() {
                 let spread = patches[k].high - patches[k].low
                 let bins = std.num.clamp(spread / 60 + 1, 2u32, AUTO_SHADES)
                 let light = auto_light(d.samples[sy + xs.source[x]])
@@ -195,7 +252,7 @@ fn path_assign_tonal(
             while patches[k].bands.len() <= shade.to_u64() {
                 patches[k].bands.push(AutoBand { owner: 0, first: p, min: p, max: p })
             }
-            if patches[k].bands[shade.to_u64()].count == 0 {
+            if patches[k].bands[shade.to_u64()].samples.count == 0 {
                 patches[k].bands[shade.to_u64()] = AutoBand { owner, first: p, min: p, max: p }
             }
             patches[k].bands[shade.to_u64()].add(p, color)
