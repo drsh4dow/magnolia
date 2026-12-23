@@ -89,11 +89,14 @@ priv fn trace_matte(samples: [u32], edge: [u64], uniform: Option<u32>) -> Option
     }
     let near = 0u64
     let broad = 0u64
+    let exact = 0u64
     for p in edge {
+        if samples[p] == color { exact += 1 }
         if trace_close(samples[p], color, 12) { near += 1 }
         if trace_close(samples[p], color, 24) { broad += 1 }
     }
-    // Allow a wider paper shade only when the entire edge fits that range.
+    // A second flat field reaching the canvas edge can be a stripe or panel.
+    if exact == broad && exact * 20 <= edge.len() * 19 { return .None }
     if near * 100 >= edge.len() * 85 { return .Some(TraceRange { color, tolerance: 12 }) }
     if broad == edge.len() { return .Some(TraceRange { color, tolerance: 24 }) }
     // A portrait can interrupt one side of a pale backdrop.
@@ -559,6 +562,19 @@ test "ambiguous low contrast fills and a narrow opaque frame survive" {
         assert d.samples[0] == 0x343434 && d.samples[31] == 0x3b3b3b
         if frame == 1 { assert d.samples[33] == 0xc8c8c8 }
     }
+}
+
+test "an opaque contrasting stripe does not turn the two side panels into bare fabric" {
+    let pixels: Vec<u8> = []
+    for i in 0..1000 {
+        let panel = i % 50 < 20 || i % 50 >= 28
+        pixels.push(if panel { 144 } else { 16 })
+        pixels.push(80)
+        pixels.push(48)
+        pixels.push(255)
+    }
+    let d = trace(Raster { width: 50, height: 20, pixels })?
+    assert d.regions.len() == 3 && d.labels[0] != 0 && d.labels[49] != 0
 }
 
 test "a portrait can interrupt a pale backdrop along the bottom edge" {
