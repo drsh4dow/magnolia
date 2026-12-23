@@ -17,7 +17,7 @@ You can also run `blood run -- digitize tests/artwork/bird.png --width 80mm -o b
 - `.pes` selects [PES 6 stitch-only](docs/pes.md) with a custom RGB thread chart. Readers that use only the embedded PEC palette can display different colors.
 - `.dst` selects [Tajima DST](docs/dst.md). Load threads in the order listed in `flower.dst.threads.txt`, including repeats. Three stationary jumps before travel mark a trim. Controllers that infer cuts from any three jumps may cut long travel too.
 
-Warnings on stderr identify details that disappear on the 0.1 mm grid. Try a larger width if a gap closes or a region is too small to sew. Invalid jobs exit nonzero. Magnolia encodes the complete result before writing it and writes the DST thread list first. A failed thread-list write leaves the DST untouched. The two files are separate writes, so a later DST write failure can leave a new list beside an older DST.
+Warnings on stderr identify details that disappear on the 0.1 mm grid. Magnolia reports up to eight collapsed gap positions on each axis and gives locations for the first eight lost regions. Try a larger width if a gap closes or a region is too small to sew. Invalid jobs exit nonzero. Magnolia encodes the complete result before writing it and writes the DST thread list first. A failed thread-list write leaves the DST untouched. The two files are separate writes, so a later DST write failure can leave a new list beside an older DST.
 
 ## How the artwork becomes stitches
 

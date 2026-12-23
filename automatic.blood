@@ -15,7 +15,6 @@ priv fn auto_axis(count: u64, width: u64, mm: f64) -> AutoAxis fails { Error } {
     AutoAxis { edges, source }
 }
 
-// Report each collapsed slit once, even if it spans many scan lines.
 priv fn auto_gaps(d: Design, axis: AutoAxis, columns: bool, mm: f64, mut warnings: Vec<str>) {
     let count = axis.edges.len() - 1
     if axis.source.len() >= count { return }
