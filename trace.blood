@@ -184,6 +184,89 @@ priv fn trace_subject(design: Design, target: TraceRange) -> bool {
     false
 }
 
+// Multiples of 0x010101 have equal red, green and blue channels.
+priv const TRACE_GRAY: u32 = 0x010101
+priv const TRACE_DARK: u32 = 96
+
+// Count neighbors with at least quarter coverage, including the center.
+priv fn trace_ink_support(d: Design, x: u64, y: u64, ink: u32, paper: u32) -> (bool, u64) {
+    let touches = false
+    let covered = 0u64
+    for row in std.num.max(y, 1) - 1..std.num.min(y + 2, d.height) {
+        for col in std.num.max(x, 1) - 1..std.num.min(x + 2, d.width) {
+            let sample = d.samples[row * d.width + col]
+            if trace_close(sample, ink, 32) { touches = true }
+            if sample * 4 <= paper * 3 + ink { covered += 1 }
+        }
+    }
+    (touches, covered)
+}
+
+// A small filled emblem with a highlight can sit on a large white canvas.
+// Measure sparsity and stroke width inside the ink bounds, ignoring margins.
+priv fn trace_ink(mut design: Design, paper: u32) -> bool {
+    if paper < 0xf0f0f0 { return false }
+    let w = design.width
+    let low = Corner { x: w, y: design.height }
+    let high = Corner { x: 0, y: 0 }
+    let histogram = Vec.filled<u64>(TRACE_DARK.to_u64(), 0)
+    let dark = 0u64
+    for p in 0..design.samples.len() {
+        let sample = design.samples[p]
+        if sample % TRACE_GRAY != 0 { return false }
+        let gray = (sample & 255).to_u64()
+        if gray >= histogram.len() { continue }
+        histogram[gray] += 1
+        dark += 1
+        low.x = std.num.min(low.x, p % w)
+        low.y = std.num.min(low.y, p / w)
+        high.x = std.num.max(high.x, p % w + 1)
+        high.y = std.num.max(high.y, p / w + 1)
+    }
+    if dark == 0 { return false }
+    let width = high.x - low.x
+    let height = high.y - low.y
+    if dark * 4 > width * height { return false }
+
+    let mode = 0u64
+    for gray in 1..histogram.len() {
+        if histogram[gray] > histogram[mode] { mode = gray }
+    }
+    let ink = mode.to_u32() * TRACE_GRAY
+    let radius = std.num.max(1u64, std.num.min(width, height) / 64)
+    let limit = TRACE_DARK * TRACE_GRAY
+    let thick = 0u64
+    let detached = 0u64
+    let mask = Vec.filled<bool>(design.samples.len(), false)
+    for p in 0..design.samples.len() {
+        let c = design.samples[p]
+        if c + 24 * TRACE_GRAY >= paper { continue }
+        let x = p % w
+        let y = p / w
+        if trace_close(c, ink, 32) {
+            mask[p] = true
+            // Junctions may be wide, but most strokes have a thin axis.
+            if x >= radius && x + radius < w && y >= radius && y + radius < design.height &&
+               design.samples[p - radius] < limit && design.samples[p + radius] < limit &&
+               design.samples[p - radius * w] < limit && design.samples[p + radius * w] < limit {
+                thick += 1
+            }
+        } else {
+            let (touches, covered) = trace_ink_support(design, x, y, ink, paper)
+            // Midtones away from strokes suggest shading, not antialiasing.
+            if !touches { detached += 1; continue }
+            // Keep thin dark tips. Require local support for lighter fringes.
+            mask[p] = c * 2 <= paper + ink || covered >= 5
+        }
+    }
+    if thick * 6 > dark || detached * 100 > dark { return false }
+    for p in 0..mask.len() {
+        if mask[p] { design.samples[p] = ink }
+        else { design.labels[p] = 0; design.samples[p] = 0 }
+    }
+    true
+}
+
 // Flood from every matching edge pixel against a fixed reference. Comparing
 // neighbors instead could walk straight across a gradual change of tone.
 priv fn trace_background(mut design: Design, edge: [u64], uniform: Option<u32>) -> bool {
@@ -377,11 +460,14 @@ priv fn trace_canvas(raster: Raster) -> Design fails { Error } {
             if raster.pixels[p * 4 + 3] == 0 { design.labels[p] = 0 }
         }
     }
-    if opaque && !trace_background(mut design, edge, border) {
-        design.warnings.push("ambiguous background on ${width}x${height} canvas: kept all $count pixels; matte ${trace_hex(matte)}")
-    }
-    for pass in 0..2 {
-        if !trace_denoise(mut design, raster.pixels) { break }
+    let ink_only = opaque && border is .Some(paper) && trace_ink(mut design, paper)
+    if !ink_only {
+        if opaque && !trace_background(mut design, edge, border) {
+            design.warnings.push("ambiguous background on ${width}x${height} canvas: kept all $count pixels; matte ${trace_hex(matte)}")
+        }
+        for pass in 0..2 {
+            if !trace_denoise(mut design, raster.pixels) { break }
+        }
     }
     trace_regions(mut design)?
     trace_boundaries(mut design)?
@@ -520,6 +606,71 @@ test "trace removes the opaque perimeter but not a matching enclosed highlight" 
             for id in loop_ref.edges { assert d.regions[dot].boundaries[0].edges.contains(-id) }
         } else { assert loop_ref.edges.len() == 12 }
     }
+}
+
+priv fn trace_ink_box() -> Raster {
+    let pixels: Vec<u8> = []
+    for y in 0..96 {
+        for x in 0..96 {
+            let box = x >= 16 && x < 80 && y >= 16 && y < 80
+            let outline = box && (x < 18 || x >= 78 || y < 18 || y >= 78)
+            let vein = x == 48 && y >= 40 && y < 78
+            let c = if outline || vein { (30 + (x + y) % 5).to_u8() }
+                    else if x >= 16 && x < 80 && y == 15 { 160u8 }
+                    else if x >= 16 && x < 80 && y == 14 { 243u8 }
+                    else if x == 15 && y == 60 { 180u8 }
+                    else { 255u8 }
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(255)
+        }
+    }
+    Raster { width: 96, height: 96, pixels }
+}
+
+test "sparse ink leaves enclosed paper bare and keeps fine strokes in one color" {
+    let d = trace(trace_ink_box())?
+    assert (try select(d, 40, 40)).is_err()
+    assert (try select(d, 40, 14)).is_err()
+    assert (try select(d, 15, 60)).is_err()
+    let outline = select(d, 16, 60)?
+    assert select(d, 48, 40)? == outline && select(d, 40, 15)? == outline
+    assert d.regions.len() == 1 && d.regions[outline].color <= 0x282828
+    assert d.samples[15 * 96 + 40] == d.samples[60 * 96 + 16]
+}
+
+test "a colored accent or gray shading keeps an outlined panel editable" {
+    for colored in [false, true] {
+        let art = trace_ink_box()
+        if colored {
+            art.pixels[(24 * art.width + 24) * 4] = 0
+        } else {
+            for y in 24..32 {
+                for x in 24..32 {
+                    let i = (y * art.width + x) * 4
+                    for channel in 0..3 { art.pixels[i + channel] = (100 + x * 2).to_u8() }
+                }
+            }
+        }
+        let d = trace(art)?
+        assert select(d, 40, 40)? != select(d, 24, 24)?
+        assert d.samples[40 * 96 + 40] == 0xffffff
+    }
+}
+
+test "a solid shape on a sparse canvas keeps its white highlight" {
+    let art = trace_ink_box()
+    for y in 24..44 {
+        for x in 24..44 {
+            if x >= 30 && x < 34 && y >= 30 && y < 34 { continue }
+            let i = (y * art.width + x) * 4
+            for channel in 0..3 { art.pixels[i + channel] = 32 }
+        }
+    }
+    let d = trace(art)?
+    let dot = select(d, 31, 31)?
+    assert d.regions[dot].color == 0xffffff && d.regions[dot].area == 16
 }
 
 test "trace keeps a full ramp editable and warns when opaque borders differ" {
