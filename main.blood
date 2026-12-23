@@ -64,15 +64,14 @@ fn cli_digitize(job: CliJob) needs { std.sys.Fs, std.sys.Stdio } fails { Error, 
     let data = std.sys.Fs.read_regular_bounded(job.input, PNG_MAX_BYTES)?
     let raster = decode_png(data, DecodeLimits {})?
     let design = trace(raster)?
-    let width_mm = match job.width_mm {
-        .Some(mm) => mm,
+    let stitches = match job.width_mm {
+        .Some(mm) => plan(design, mm)?,
         .None => {
-            let mm = automatic_width_mm(design)?
+            let (mm, chosen) = automatic_size(design)?
             std.sys.Stdio.eprintln("automatic width: --width ${mm}mm")
-            mm
+            chosen ?? plan(design, mm)?
         },
     }
-    let stitches = plan(design, width_mm)?
     for warning in stitches.warnings { std.sys.Stdio.eprintln("warning: $warning") }
 
     cli_destination(job.output, source)?

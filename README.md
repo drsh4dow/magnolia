@@ -12,7 +12,7 @@ blood build -o magnolia
 ./magnolia digitize tests/artwork/flower.png -o flower.dst
 ```
 
-Without `--width`, Magnolia looks for thin marks and narrow gaps in both directions. It normally fits the longer side to 80 to 140 mm, giving finer detail more room. Very narrow canvases can use up to 200 mm. Check the result against your hoop before sewing.
+Without `--width`, Magnolia starts with an 80 mm long side. Thin marks and narrow gaps can raise the suggested size to 140 mm. If enlargement adds too many trims, thread changes, or stitches under 0.5 mm, Magnolia prefers the starting size unless it loses too much stitch coverage. It also retries at that size if the larger plan exceeds the event limit. Very narrow canvases can use up to 200 mm. Check the result against your hoop before sewing.
 
 Magnolia prints the chosen width to stderr, for example `automatic width: --width 85.0mm`. Pass that argument to reproduce the same plan, as in `./magnolia digitize tests/artwork/flower.png --width 85.0mm -o flower.pes`. An explicit width must be positive and end in `mm`. It includes transparent margins. The height follows the canvas aspect ratio.
 
@@ -73,7 +73,7 @@ fn digitize_pair(data: [u8]) -> (Vec<u8>, magnolia.Dst) fails { magnolia.Error }
 }
 ```
 
-Call `magnolia.automatic_width_mm(design)?` for the suggested width. Replan the same design to keep edits at another size. Read `Plan.warnings` for scale losses. To export identical sewing in both formats, pass the same plan to `magnolia.pes` and `magnolia.dst`. The latter returns `bytes` and `threads`. The [composition guide](docs/stitches.md) shows how to build a plan from underlay, fill, satin, and running stitches without an image.
+Call `magnolia.automatic_width_mm(design)?` for the same width the CLI would choose. Sizing may compare two stitch plans. Replan the same design to keep edits at another size. Read `Plan.warnings` for scale losses. To export identical sewing in both formats, pass the same plan to `magnolia.pes` and `magnolia.dst`. The latter returns `bytes` and `threads`. The [composition guide](docs/stitches.md) shows how to build a plan from underlay, fill, satin, and running stitches without an image.
 
 ## Verify the output
 

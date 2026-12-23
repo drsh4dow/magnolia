@@ -7,7 +7,17 @@ magnolia digitize flower.png -o flower.pes
 magnolia digitize flower.png --width 80mm -o flower.dst
 ```
 
-Width includes the entire canvas. With no supplied width, count horizontal and vertical runs of a single region or enclosed gap that would be at most 1 mm thick on an 80 mm long side. Each canvas length of these runs adds 40 mm to the suggested long side, up to 140 mm. For extreme aspect ratios, aim for at least 0.3 mm on the short side without exceeding 200 mm. The CLI prints the selected width. Repeating it explicitly must reproduce the same files.
+Width includes the entire canvas. An explicit width bypasses automatic sizing. Otherwise, start with an 80 mm long side. Count horizontal and vertical runs of a single region or enclosed gap that would be at most 1 mm thick at that size. Each canvas length of these runs adds 40 mm to the proposed long side, up to 140 mm. For both sizes, aim for at least 0.3 mm on the short side without exceeding 200 mm.
+
+Plan the proposed size first. If it fails, try the starting size. For a successful enlargement, compare against the starting plan only if the larger plan exceeds one of these counts:
+
+- 200 trims
+- 24 thread changes
+- 2,000 stitches shorter than 0.5 mm
+
+If any count increases by more than both the listed amount and half its starting value, check how much of the artwork the smaller plan still sews. Map each stitch's endpoints and midpoint onto an 80 by 80 grid over the canvas. Ignore jump paths. Use the smaller plan only if it reaches at least seven eighths of the cells marked by the larger plan. Otherwise keep the enlargement, including when only the larger plan succeeds.
+
+These are sizing heuristics, not machine limits. The CLI reads and traces the image once, makes at most two plans, and prints the selected width. Repeating it explicitly must reproduce the same files.
 
 To check the command with a transparent ring and bar:
 
@@ -36,7 +46,7 @@ blood run -- digitize ring.png --width 60mm -o ring.pes
 ## Acceptance criteria
 
 - [ ] **The original command produces a PES file.** Check: repeat the recipe above. Expect exit zero and an independently readable, nonempty PES at the requested path. Its sewn paths form a continuous ring and a separate bar. No sewn segment, including underlay, crosses the hole or joins the bar to the ring.
-- [ ] **Size can be automatic.** Check both formats on a portrait canvas. Thinner marks at the same aspect ratio should increase the suggested width. Replaying the printed argument must yield identical files, including the thread list.
+- [ ] **Size can be automatic.** Check both formats on a portrait canvas. Thinner marks at the same aspect ratio should increase the suggested width. Replaying the printed argument must yield identical files, including the thread list. On grids of separate dots, keep useful enlargement but avoid sharp increases in trims, short stitches, or changes. If the larger plan exceeds the event limit, use the starting size when it fits.
 - [ ] **Machine travel stays bounded on a noisy gradient.** Check the synthetic shaded ring in `tools/acceptance.py` at 80 mm. Keep its hole, separate bar and ordered shading. Require fewer than 190 trims, less than 1,500 mm of jump travel and fewer than 1,300 stitches under 0.5 mm. Every jump after the first must follow a trim.
 - [ ] **Width includes transparent margins.** Check: plan the same PNG at 60 and 30 mm. The canvases measure 60 by 30 and 30 by 15 mm. The design's left margin measures 3 and 1.5 mm. The hole measures 12 and 6 mm across. The gap measures 0.9 and 0.45 mm. Both decoded results keep the hole and gap open. Double every pixel in each dimension and repeat at 60 mm. The physical outlines stay in place within one 0.1 mm grid step.
 - [ ] **PNG variants retain their pixels.** Check: decode reference indexed, grayscale, grayscale with alpha, RGB, and RGBA images. Include transparency tables, partial alpha, interlacing, and 16-bit samples. Match dimensions and every straight-alpha RGBA8 sample from an independent decoder. Expand palettes and transparency first. Scale each sample to 0 through 255 by its source maximum, rounding to nearest. Compare stored colors without gamma or profile transforms. Write and reread a binary fixture containing every byte value in order. Expect exact equality.

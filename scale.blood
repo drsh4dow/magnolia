@@ -24,8 +24,77 @@ priv fn narrow_runs(d: Design, columns: bool) -> u64 {
     count
 }
 
-/// Suggested canvas width for a traced design, including its margins.
-pub fn automatic_width_mm(design: Design) -> f64 fails { Error } {
+priv struct ScaleLoad {
+    trims: u64 = 0
+    changes: u64 = 0
+    short: u64 = 0
+}
+
+priv fn scale_load(stitches: Plan) -> ScaleLoad {
+    let load = ScaleLoad {}
+    let at = Point { x: 0, y: 0 }
+    for event in stitches.events {
+        match event {
+            .Jump(p) => at = p,
+            .Sew(p) => {
+                let dx = p.x - at.x
+                let dy = p.y - at.y
+                if dx * dx + dy * dy < 25 { load.short += 1 }
+                at = p
+            },
+            .Trim => load.trims += 1,
+            .Change(_) => load.changes += 1,
+            .End => break,
+        }
+    }
+    load
+}
+
+// Tolerate modest extra work for fine detail. On already busy plans,
+// require a rise of more than half before giving up the larger size.
+priv fn ScaleLoad.excessive(load: ScaleLoad, base: ScaleLoad) -> bool {
+    load.trims > base.trims + std.num.max(200u64, base.trims / 2) ||
+    load.changes > base.changes + std.num.max(24u64, base.changes / 2) ||
+    load.short > base.short + std.num.max(2000u64, base.short / 2)
+}
+
+// Compare the same parts of the artwork at both sizes. Sample each sew
+// at its ends and middle, never along a jump.
+priv fn scale_footprint(stitches: Plan) -> Vec<bool> {
+    let side = 80i64
+    let cells = Vec.filled<bool>((side * side).to_u64(), false)
+    let at = Point { x: 0, y: 0 }
+    for event in stitches.events {
+        if event is .Jump(p) { at = p }
+        if event is .Sew(p) {
+            for i in 0i64..=2 {
+                let x = (at.x * (2 - i) + p.x * i) * side / (2 * stitches.width)
+                let y = (at.y * (2 - i) + p.y * i) * side / (2 * stitches.height)
+                // A boundary stitch can land exactly on the bottom or right edge.
+                let cell = std.num.min(y, side - 1) * side + std.num.min(x, side - 1)
+                cells[cell.to_u64()] = true
+            }
+            at = p
+        }
+    }
+    cells
+}
+
+priv fn keeps_footprint(smaller: Plan, larger: Plan) -> bool {
+    let small = scale_footprint(smaller)
+    let large = scale_footprint(larger)
+    let occupied = 0u64
+    let missing = 0u64
+    for i in 0..large.len() {
+        if !large[i] { continue }
+        occupied += 1
+        if !small[i] { missing += 1 }
+    }
+    missing * 8 <= occupied
+}
+
+// Return the chosen plan when sizing has already computed it.
+fn automatic_size(design: Design) -> (f64, Option<Plan>) fails { Error } {
     let limits = DecodeLimits {}
     if design.width == 0 || design.height == 0 || design.width > limits.axis || design.height > limits.axis ||
        design.width * design.height > limits.pixels || design.labels.len() != design.width * design.height {
@@ -33,15 +102,29 @@ pub fn automatic_width_mm(design: Design) -> f64 fails { Error } {
     }
     let longest = std.num.max(design.width, design.height)
     let detail = narrow_runs(design, false) + narrow_runs(design, true)
-    // One canvas length of thin strokes adds 40 mm. Limit dense artwork
-    // to 140 mm on the long side to keep fill and travel costs bounded.
     let side = 80 + std.num.min(60u64, detail * 40 / longest)
-    // Aim for at least 0.3 mm on the short side so a stitch fits. At
-    // extreme ratios use all 200 mm and let plan diagnose unsewable art.
+    // Both sizes aim for 0.3 mm on the short side, subject to the 200 mm limit.
     let shortest = std.num.min(design.width, design.height)
-    let target = std.num.max(side * 1000, (300 * longest + shortest - 1) / shortest)
-    let microns = std.num.min(200000u64, target) * design.width / longest
-    microns.to_f64() / 1000.0
+    let floor = std.num.min(200000u64, (300 * longest + shortest - 1) / shortest)
+    let base = (std.num.max(80000u64, floor) * design.width / longest).to_f64() / 1000.0
+    let proposed = (std.num.max(side * 1000, floor) * design.width / longest).to_f64() / 1000.0
+    if proposed == base { return (base, .None) }
+
+    let .Ok(larger) = try plan(design, proposed) else { return (base, .None) }
+    let load = scale_load(larger)
+    if load.excessive(ScaleLoad {}) {
+        if (try plan(design, base)) is .Ok(smaller) &&
+           load.excessive(scale_load(smaller)) && keeps_footprint(smaller, larger) {
+            return (base, .Some(move smaller))
+        }
+    }
+    (proposed, .Some(move larger))
+}
+
+/// Suggested canvas width for a traced design, including its margins.
+pub fn automatic_width_mm(design: Design) -> f64 fails { Error } {
+    let (mm, _) = automatic_size(design)?
+    mm
 }
 
 priv fn scale_sample(width: u64, height: u64, thickness: u64) -> Design fails { Error } {
@@ -74,4 +157,82 @@ test "automatic sizing fits both grid limits on very long canvases" {
         assert mm >= 0.05 && mm <= 200.0
         assert height_mm >= 0.05 && height_mm <= 200.0
     }
+}
+
+priv fn scale_tiles(side: u64, pitch: u64, size: u64) -> Design fails { Error } {
+    let pixels = Vec.filled<u8>(side * side * 4, 0)
+    for y in 0..side {
+        for x in 0..side {
+            if x % pitch < size && y % pitch < size { pixels[(y * side + x) * 4 + 3] = 255 }
+        }
+    }
+    trace(Raster { width: side, height: side, pixels })?
+}
+
+test "automatic sizing avoids a second trim per square but enlarges finer dots" {
+    let squares = scale_tiles(200, 10, 2)?
+    let mm = automatic_width_mm(squares)?
+    let result = plan(squares, mm)?
+    let trims = 0u64
+    for event in result.events {
+        if event == .Trim { trims += 1 }
+    }
+    assert result.warnings.is_empty() && trims == 399
+    let dots = scale_tiles(200, 10, 1)?
+    assert automatic_width_mm(dots)? > mm
+}
+
+test "automatic sizing avoids a surge in short stitches even at equal trim counts" {
+    let dots = scale_tiles(240, 10, 1)?
+    let result = plan(dots, automatic_width_mm(dots)?)?
+    let at = Point { x: 0, y: 0 }
+    let short = 0u64
+    for event in result.events {
+        if event is .Jump(p) { at = p }
+        if event is .Sew(p) {
+            let dx = p.x - at.x
+            let dy = p.y - at.y
+            if dx * dx + dy * dy < 25 { short += 1 }
+            at = p
+        }
+    }
+    assert result.warnings.is_empty() && short < 2000
+}
+
+test "automatic sizing avoids a surge in thread changes on similar accents" {
+    let dots = scale_tiles(200, 20, 2)?
+    for i in 0..dots.regions.len() {
+        dots.regions[i].color = ((i / 10 * 256 + i % 10) * 24).to_u32()
+    }
+    let result = plan(dots, automatic_width_mm(dots)?)?
+    let changes = 0u64
+    for event in result.events {
+        if event is .Change(_) { changes += 1 }
+    }
+    assert changes > 0 && changes < 50
+}
+
+test "automatic sizing retries a smaller plan when enlargement exceeds the event limit" {
+    let tiles = scale_tiles(600, 3, 2)?
+    assert (try plan(tiles, 140.0)).is_err()
+    let result = plan(tiles, automatic_width_mm(tiles)?)?
+    assert result.warnings.is_empty() && !result.events.is_empty()
+}
+
+test "automatic sizing keeps fine linework when the cheaper plan only sews the block" {
+    let pixels = Vec.filled<u8>(800 * 40 * 4, 0)
+    for y in 0..40 {
+        for x in 0..800 {
+            if x < 40 || (x > 40 && x % 4 == 0 && (y < 10 || y >= 30)) {
+                pixels[(y * 800 + x) * 4 + 3] = 255
+            }
+        }
+    }
+    let design = trace(Raster { width: 800, height: 40, pixels })?
+    let result = plan(design, automatic_width_mm(design)?)?
+    let right = false
+    for event in result.events {
+        if event is .Sew(p) && p.x > result.width / 2 { right = true }
+    }
+    assert right
 }
