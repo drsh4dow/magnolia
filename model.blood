@@ -1,0 +1,91 @@
+namespace magnolia
+
+pub struct Error { message: str }
+
+/// Straight-alpha RGBA8, in row-major order.
+pub struct Raster { width: u64, height: u64, pixels: Vec<u8> }
+
+@derive(Copy)
+pub struct DecodeLimits {
+    axis: u64 = 4096
+    pixels: u64 = 4000000
+    scanlines: u64 = 33554432
+}
+
+@derive(Copy, Eq)
+pub enum Direction { Auto, Horizontal, Vertical }
+
+/// Pixel corners in source coordinates, positive down and right.
+@derive(Copy, Eq)
+pub struct Corner { x: u64, y: u64 }
+
+@derive(Copy, Eq)
+pub struct Edge { a: Corner, b: Corner }
+
+/// Signed, one-based edge references. A negative reference traverses b to a.
+pub struct Boundary { edges: Vec<i64>, hole: bool }
+
+/// The bounding box includes min and excludes max. Colors are packed 0xRRGGBB.
+pub struct Region {
+    min: Corner
+    max: Corner
+    color: u32
+    area: u64
+    boundaries: Vec<Boundary>
+    direction: Direction = .Auto
+}
+
+/// Labels are one-based region IDs. Zero is bare fabric.
+pub struct Design {
+    width: u64
+    height: u64
+    labels: Vec<u32>
+    samples: Vec<u32>
+    regions: Vec<Region>
+    edges: Vec<Edge>
+    warnings: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub struct Point { x: i64, y: i64 }
+
+@derive(Copy, Eq)
+pub enum Event {
+    Sew(Point)
+    Jump(Point)
+    Trim
+    Change(u32)
+    End
+}
+
+/// The needle starts at the canvas origin. All positions are absolute 0.1 mm steps.
+pub struct Plan {
+    width: i64
+    height: i64
+    initial: u32
+    events: Vec<Event>
+    warnings: Vec<str>
+}
+
+pub struct Dst { bytes: Vec<u8>, threads: str }
+
+const MAX_EVENTS: u64 = 200000
+const MAX_THREADS: u64 = 200
+
+// A tie keeps the earlier palette entry. Squared RGB distance is at most 3 * 255².
+fn nearest_rgb(rgb: u32, palette: [u32]) -> u64 {
+    let best = 195076i64
+    let index = 0u64
+    for i in 0..palette.len() {
+        let color = palette[i]
+        let r = (rgb >> 16).to_i64() - (color >> 16).to_i64()
+        let g = ((rgb >> 8) & 255).to_i64() - ((color >> 8) & 255).to_i64()
+        let b = (rgb & 255).to_i64() - (color & 255).to_i64()
+        let distance = r * r + g * g + b * b
+        if distance < best {
+            best = distance
+            index = i
+        }
+    }
+    index
+}

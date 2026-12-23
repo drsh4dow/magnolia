@@ -1,0 +1,164 @@
+namespace magnolia
+
+// PES 6 stitch-only profile. See docs/pes.md for the reference files.
+pub fn pes(plan: Plan) -> Vec<u8> fails { Error } {
+    if plan.width < 1 || plan.height < 1 || plan.width > 2047 || plan.height > 2047 {
+        fail Error { message: "PES canvas must be 1..2047 tenths of a mm per axis" }
+    }
+    let n = plan.events.len()
+    if n == 0 || n > MAX_EVENTS || plan.events[n - 1] != .End {
+        fail Error { message: "PES needs at most 200000 events and a final End" }
+    }
+    let threads: Vec<u32> = [plan.initial]
+    let records = std.bytes.Bytes.with_capacity(n * 4)
+    let pos = Point { x: 0, y: 0 }
+    let low = Point { x: plan.width, y: plan.height }
+    let high = pos
+    let sewn = false
+    for i in 0..n {
+        let event = plan.events[i]
+        let target = match event {
+            .Sew(p) => {
+                sewn = true
+                p
+            },
+            .Jump(p) => p,
+            .Trim => {
+                if !(plan.events[i + 1] is .Jump(_)) {
+                    fail Error { message: "PES requires a jump immediately after a trim" }
+                }
+                continue
+            },
+            .Change(rgb) => {
+                if threads.len() >= MAX_THREADS {
+                    fail Error { message: "PES supports at most 200 thread blocks" }
+                }
+                records.push_u16_be(0xfeb0)
+                records.push_byte(if threads.len() % 2 == 1 { 2 } else { 1 })
+                threads.push(rgb)
+                continue
+            },
+            .End => {
+                if i + 1 != n { fail Error { message: "PES cannot encode events after End" } }
+                records.push_byte(0xff)
+                continue
+            },
+        }
+        if target.x < 0 || target.y < 0 || target.x > plan.width || target.y > plan.height {
+            fail Error { message: "PES movement outside canvas at event $i" }
+        }
+        let flag: u16 = if event is .Sew(_) {
+            0
+        } else if i > 0 && plan.events[i - 1] == .Trim {
+            0x2000
+        } else {
+            0x1000
+        }
+        pes_axis(mut records, target.x - pos.x, flag)
+        pes_axis(mut records, target.y - pos.y, flag)
+        pos = target
+        low.x = std.num.min(low.x, pos.x)
+        low.y = std.num.min(low.y, pos.y)
+        high.x = std.num.max(high.x, pos.x)
+        high.y = std.num.max(high.y, pos.y)
+    }
+    if !sewn { fail Error { message: "PES requires a stitch" } }
+    let out = std.bytes.Bytes.new()
+    pes_header(mut out, threads)?
+    pes_pec(mut out, threads, records, low, high)
+    out.into_vec()
+}
+
+priv fn pes_axis(mut records: std.bytes.Bytes, delta: i64, flag: u16) {
+    if flag == 0 && delta >= -64 && delta <= 63 {
+        records.push_byte((delta & 127).to_u8())
+    } else {
+        records.push_u16_be(0x8000 | flag | (delta & 4095).to_u16())
+    }
+}
+
+priv fn pes_header(mut out: std.bytes.Bytes, threads: [u32]) fails { Error } {
+    out.push_str("#PES0060")
+    out.push_u32_le(0)
+    out.push_u16_le(1)
+    out.push_str("02")
+    out.resize(out.len() + 5, 0)
+    // Reference design-page settings and identity transform.
+    let page: Vec<u16> = [0, 0, 100, 100, 0, 200, 200, 100, 100, 100, 7, 19, 1, 1, 0, 100, 1, 0]
+    for value in page { out.push_u16_le(value) }
+    out.push_byte(0)
+    out.push_u32_le(0x3f800000)
+    out.push_u64_le(0)
+    out.push_u32_le(0x3f800000)
+    out.push_u64_le(0)
+    out.resize(out.len() + 6, 0)
+    out.push_u16_le(threads.len().to_u16())
+    for i in 0..threads.len() {
+        if threads[i] > 0xffffff { fail Error { message: "PES thread $i must be 24-bit RGB" } }
+        // Distinct catalog numbers keep adjacent equal RGBs as color changes.
+        let catalog = "${i + 1}"
+        out.push_byte(catalog.len().to_u8())
+        out.push_str(catalog)
+        out.push_u24_be(threads[i])
+        out.push_byte(0)
+        out.push_u32_le(10)
+        out.resize(out.len() + 3, 0)
+    }
+    out.resize(out.len() + 11, 0)
+    out.put_u32_le(8, out.len().to_u32())
+}
+
+priv fn pes_pec(mut out: std.bytes.Bytes, threads: [u32], records: [u8], low: Point, high: Point) {
+    let start = out.len()
+    out.push_str("LA:Magnolia        \r")
+    out.resize(start + 32, 32)
+    out.push_u16_be(0xff00)
+    out.push_byte(6)
+    out.push_byte(38)
+    out.resize(start + 48, 32)
+    out.push_byte((threads.len() - 1).to_u8())
+    for rgb in threads { out.push_byte(pes_legacy_index(rgb)) }
+    out.resize(start + 512, 32)
+    out.push_u16_le(0)
+    out.push_u24_le((16 + records.len()).to_u32())
+    out.push_u24_be(0x31fff0)
+    out.push_u16_le((high.x - low.x).to_u16())
+    out.push_u16_le((high.y - low.y).to_u16())
+    out.push_u16_le(480)
+    out.push_u16_le(432)
+    out.push_bytes(records)
+    // Blank PEC thumbnails, then the stitch-only v6 addendum.
+    out.resize(out.len() + 228 * (threads.len() + 1), 0)
+    out.push_byte(0xff)
+    out.resize(out.len() + 127, 32)
+    out.push_u16_le(0)
+}
+
+// Legacy PEC color hints. The PES chart above carries the actual thread RGBs.
+priv fn pes_legacy_index(rgb: u32) -> u8 {
+    let palette: Vec<u32> = [
+        0x0e1f7c, 0x0a55a3, 0x008777, 0x4b6baf, 0xed171f, 0xd15c00, 0x913697, 0xe49acb,
+        0x915fac, 0x9ed67d, 0xe8a900, 0xfeba35, 0xffff00, 0x70bc1f, 0xba9800, 0xa8a8a8,
+        0x7d6f00, 0xffffb3, 0x4f5556, 0x000000, 0x0b3d91, 0x770176, 0x293133, 0x2a1301,
+        0xf64a8a, 0xb27624, 0xfcbbc5, 0xfe370f, 0xf0f0f0, 0x6a1c8a, 0xa8ddc4, 0x2584bb,
+        0xfeb343, 0xfff36b, 0xd0a660, 0xd15400, 0x66ba49, 0x134a46, 0x878787, 0xd8ccc6,
+        0x435607, 0xfdd9de, 0xf993bc, 0x003822, 0xb2afd4, 0x686ab0, 0xefe3b9, 0xf73866,
+        0xb54b64, 0x132b1a, 0xc70156, 0xfe9e32, 0xa8deeb, 0x00673e, 0x4e2990, 0x2f7e20,
+        0xffcccc, 0xffd911, 0x095ba6, 0xf0f970, 0xe3f35b, 0xff9900, 0xfff08d, 0xffc8c8,
+    ]
+    (nearest_rgb(rgb, palette) + 1).to_u8()
+}
+
+test "PES rejects an orphan trim, out-of-canvas sew, invalid RGB and missing End" {
+    let point = Point { x: 1, y: 1 }
+    let p = Plan { width: 1, height: 1, initial: 0, events: [.Sew(point), .Trim, .End], warnings: [] }
+    assert (try pes(p)).is_err()
+    p.events[1] = .Sew(Point { x: 2, y: 1 })
+    assert (try pes(p)).is_err()
+    p.events[1] = .Change(0x1000000)
+    assert (try pes(p)).is_err()
+    p.events[1] = .Sew(point)
+    assert (try pes(p)).is_ok()
+    p.events[2] = .Jump(point)
+    assert (try pes(p)).is_err()
+}

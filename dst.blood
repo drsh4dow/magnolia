@@ -1,0 +1,134 @@
+namespace magnolia
+
+// Each mask puts the positive digit in its byte of a big-endian record.
+// Negative X shifts left one bit. Positive plan Y points down (negative DST Y).
+priv fn dst_record(mut out: std.bytes.Bytes, dx: i64, dy: i64, command: u32) {
+    let x_masks: [u32; 5] = [0x010000, 0x000100, 0x040000, 0x000400, 0x000004]
+    let y_masks: [u32; 5] = [0x400000, 0x004000, 0x100000, 0x001000, 0x000010]
+    // Adding 11111 base three maps digits -1, 0, 1 to 0, 1, 2.
+    let x = dx + 121
+    let y = dy + 121
+    let bits = command
+    for i in 0..5 {
+        if x % 3 == 2 { bits = bits | x_masks[i] }
+        if x % 3 == 0 { bits = bits | (x_masks[i] << 1) }
+        if y % 3 == 2 { bits = bits | y_masks[i] }
+        if y % 3 == 0 { bits = bits | (y_masks[i] << 1) }
+        x = x / 3
+        y = y / 3
+    }
+    out.push_u24_be(bits)
+}
+
+priv struct DstPath {
+    at: Point = Point { x: 0, y: 0 }
+    extent: Point = Point { x: 0, y: 0 }
+    records: std.bytes.Bytes
+}
+
+priv fn dst_offset(delta: i64, part: i64, parts: i64) -> i64 {
+    let bias = if delta < 0 { -(parts / 2) } else { parts / 2 }
+    (delta * part + bias) / parts
+}
+
+priv fn DstPath.travel(mut path: DstPath, target: Point, jump: bool, plan: Plan) fails { Error } {
+    if target.x < 0 || target.y < 0 || target.x > plan.width || target.y > plan.height {
+        fail Error { message: "DST movement outside canvas at ${target.x},${target.y}" }
+    }
+    let dx = target.x - path.at.x
+    let dy = target.y - path.at.y
+    let span = std.num.max(std.num.max(dx, -dx), std.num.max(dy, -dy))
+    if !jump && span > 121 {
+        fail Error { message: "DST sew exceeds 121 steps on one axis at ${target.x},${target.y}" }
+    }
+    let parts = std.num.max(1, (span + 120) / 121)
+    let start = path.at
+    for i in 1..=parts {
+        let x = start.x + dst_offset(dx, i, parts)
+        let y = start.y + dst_offset(dy, i, parts)
+        dst_record(mut path.records, x - path.at.x, y - path.at.y, if jump { 0x83 } else { 3 })
+        path.at = Point { x, y }
+    }
+    path.extent.x = std.num.max(path.extent.x, target.x)
+    path.extent.y = std.num.max(path.extent.y, target.y)
+}
+
+priv fn dst_thread(mut threads: str, rgb: u32) fails { Error } {
+    if rgb > 0xffffff { fail Error { message: "DST thread must be 24-bit RGB" } }
+    let digits = "0123456789ABCDEF"
+    threads.push("#")
+    for i in 0..6 {
+        let n = ((rgb >> (20 - i.to_u32() * 4)) & 15).to_u64()
+        threads.push(digits[n..n + 1])
+    }
+    threads.push("\n")
+}
+
+priv fn dst_field(value: i64, width: u64) -> str {
+    let digits = "$value"
+    let spaces = "       "
+    "${spaces[0..width - digits.len()]}$digits\r"
+}
+
+priv fn dst_file(path: DstPath, changes: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512 + path.records.len())
+    out.push_str("LA:Magnolia        \r")
+    out.push_str("ST:${dst_field((path.records.len() / 3).to_i64(), 7)}CO:${dst_field(changes, 3)}")
+    out.push_str("+X:${dst_field(path.extent.x, 5)}-X:    0\r")
+    out.push_str("+Y:    0\r-Y:${dst_field(path.extent.y, 5)}")
+    out.push_str("AX:+${dst_field(path.at.x, 5)}")
+    let sign = if path.at.y == 0 { "+" } else { "-" }
+    out.push_str("AY:$sign${dst_field(path.at.y, 5)}")
+    out.push_str("MX:+    0\rMY:+    0\rPD:******\r")
+    out.push_byte(26)
+    while out.len() < 512 { out.push_byte(32) }
+    out.push_bytes(path.records.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Tajima DST with explicit three-stationary-jump trims. See docs/dst.md.
+pub fn dst(plan: Plan) -> Dst fails { Error } {
+    if plan.width < 1 || plan.height < 1 || plan.width > 2000 || plan.height > 2000 {
+        fail Error { message: "DST canvas must be 1 to 2000 steps on each axis" }
+    }
+    let count = plan.events.len()
+    if count == 0 || count > MAX_EVENTS || plan.events[count - 1] != .End {
+        fail Error { message: "DST requires at most 200000 events ending in End" }
+    }
+    let path = DstPath { records: std.bytes.Bytes.new() }
+    let threads = ""
+    dst_thread(mut threads, plan.initial)?
+    let changes: i64 = 0
+    for i in 0..count {
+        match plan.events[i] {
+            .Sew(p) => path.travel(p, false, plan)?,
+            .Jump(p) => {
+                if i > 0 && plan.events[i - 1] is .Jump(_) {
+                    fail Error { message: "DST cannot distinguish adjacent planned jumps from subdivisions" }
+                }
+                path.travel(p, true, plan)?
+            },
+            .Trim => {
+                if i > 0 && plan.events[i - 1] is .Jump(_) {
+                    fail Error { message: "DST trim cannot directly follow another jump" }
+                }
+                let .Jump(p) = plan.events[i + 1] else {
+                    fail Error { message: "DST trim requires a following jump" }
+                }
+                if p == path.at { fail Error { message: "DST trim requires nonzero travel" } }
+                for _ in 0..3 { path.records.push_u24_be(0x83) }
+            },
+            .Change(rgb) => {
+                changes = changes + 1
+                if changes > 999 { fail Error { message: "DST supports at most 999 color stops" } }
+                dst_thread(mut threads, rgb)?
+                path.records.push_u24_be(0xc3)
+            },
+            .End => {
+                if i + 1 != count { fail Error { message: "DST has events after End" } }
+                path.records.push_u24_be(0xf3)
+            },
+        }
+    }
+    Dst { bytes: dst_file(path, changes), threads }
+}

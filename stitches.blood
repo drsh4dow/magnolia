@@ -1,0 +1,312 @@
+namespace magnolia
+
+/// Absolute position or canvas size in millimeters.
+@derive(Copy)
+pub struct Mm { x: f64, y: f64 }
+
+/// A rectangle with a physical distance between rows or satin penetrations.
+@derive(Copy)
+pub struct StitchBand { min: Mm, max: Mm, spacing: f64 }
+
+pub enum Stitch {
+    Underlay(StitchBand)
+    Fill(StitchBand)
+    Satin(StitchBand)
+    Run(Vec<Mm>)
+    Sew(Mm)
+    Jump(Mm)
+    Trim
+    Change(u32)
+}
+
+/// Round an absolute coordinate to the nearest tenth, ties away from zero.
+pub fn grid(mm: f64) -> i64 fails { Error } {
+    let steps = mm * 10.0
+    if !std.f64.is_finite(steps) || steps <= -9223372036854775808.0 || steps >= 9223372036854775808.0 {
+        fail Error { message: "position must be finite and fit the stitch grid" }
+    }
+    let whole = steps.to_i64()
+    let fraction = steps - whole.to_f64()
+    if fraction >= 0.5 { return whole + 1 }
+    if fraction <= -0.5 { return whole - 1 }
+    whole
+}
+
+priv fn stitch_point(at: Mm) -> Point fails { Error } {
+    Point { x: grid(at.x)?, y: grid(at.y)? }
+}
+
+priv fn stitch_check_position(at: Point, canvas: Point) fails { Error } {
+    if at.x < 0 || at.y < 0 || at.x > canvas.x || at.y > canvas.y {
+        fail Error { message: "rounded stitch position (${at.x}, ${at.y}) outside canvas in tenths of a millimeter" }
+    }
+}
+
+/// Check absolute grid endpoints without changing or subdividing any movement.
+pub fn validate_movements(work: Plan, max_sew_mm: f64) fails { Error } {
+    let canvas = Point { x: work.width, y: work.height }
+    if canvas.x < 1 || canvas.y < 1 || canvas.x > 2000 || canvas.y > 2000 {
+        fail Error { message: "stitch canvas must measure 1 to 2000 grid steps on each axis" }
+    }
+    if !std.f64.is_finite(max_sew_mm) || max_sew_mm <= 0.0 {
+        fail Error { message: "maximum sew length must be positive and finite" }
+    }
+    let limit = max_sew_mm * 10.0
+    let here = Point { x: 0, y: 0 }
+    for event in work.events {
+        match event {
+            .Jump(to) => {
+                stitch_check_position(to, canvas)?
+                here = to
+            },
+            .Sew(to) => {
+                stitch_check_position(to, canvas)?
+                let dx = to.x - here.x
+                let dy = to.y - here.y
+                if (dx * dx + dy * dy).to_f64() > limit * limit {
+                    fail Error { message: "rounded sew to (${to.x}, ${to.y}) exceeds maximum sew length" }
+                }
+                here = to
+            },
+            .Trim => {},
+            .Change(_) => {},
+            .End => {},
+        }
+    }
+}
+
+priv fn stitch_emit(mut events: Vec<Event>, event: Event) fails { Error } {
+    if events.len() >= MAX_EVENTS {
+        fail Error { message: "composition exceeds 200000 events; increase spacing or use fewer operations" }
+    }
+    events.push(event)
+}
+
+/// Choose needle sites along a physical line before rounding any of them.
+priv fn stitch_line(mut events: Vec<Event>, a: Mm, b: Mm) fails { Error } {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let parts: i64 = 1
+    let pitch = 2.5
+    while dx * dx + dy * dy > pitch * pitch * (parts * parts).to_f64() {
+        parts = parts + 1
+    }
+    for i in 1..parts {
+        let t = i.to_f64() / parts.to_f64()
+        let at = Mm { x: a.x + dx * t, y: a.y + dy * t }
+        stitch_emit(mut events, .Sew(stitch_point(at)?))?
+    }
+    stitch_emit(mut events, .Sew(stitch_point(b)?))?
+}
+
+priv fn stitch_vertex(at: Mm) fails { Error } {
+    if !(at.x >= 0.0 && at.x <= 200.0 && at.y >= 0.0 && at.y <= 200.0) {
+        fail Error { message: "run and band coordinates must lie within 0 to 200 mm" }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StitchRows { Vertical, Horizontal, Zigzag }
+
+priv fn stitch_rows(mut events: Vec<Event>, band: StitchBand, rows: StitchRows) fails { Error } {
+    stitch_vertex(band.min)?
+    stitch_vertex(band.max)?
+    let low = stitch_point(band.min)?
+    let high = stitch_point(band.max)?
+    if low.x >= high.x || low.y >= high.y {
+        fail Error { message: "stitch band must have positive width and height on the grid" }
+    }
+    let vertical = rows == StitchRows.Vertical
+    let start = if vertical { band.min.x } else { band.min.y }
+    let end = if vertical { band.max.x } else { band.max.y }
+    if !(band.spacing >= 0.1 && band.spacing <= end - start) {
+        fail Error { message: "spacing must be at least 0.1 mm and fit inside the stitch band" }
+    }
+    let i: i64 = 0
+    let last = band.min
+    loop {
+        let offset = start + (i.to_f64() + 0.5) * band.spacing
+        if offset >= end { break }
+        let a = if vertical { Mm { x: offset, y: band.min.y } } else { Mm { x: band.min.x, y: offset } }
+        let b = if vertical { Mm { x: offset, y: band.max.y } } else { Mm { x: band.max.x, y: offset } }
+        let from = if i % 2 == 0 { a } else { b }
+        let to = if i % 2 == 0 { b } else { a }
+        if i == 0 {
+            stitch_emit(mut events, .Jump(stitch_point(from)?))?
+        }
+        if rows == StitchRows.Zigzag {
+            if i == 0 { stitch_emit(mut events, .Sew(stitch_point(from)?))? }
+            stitch_emit(mut events, .Sew(stitch_point(to)?))?
+        } else {
+            if i > 0 { stitch_line(mut events, last, from)? }
+            stitch_line(mut events, from, to)?
+        }
+        last = to
+        i = i + 1
+    }
+}
+
+pub fn compose(size: Mm, initial: u32, operations: [Stitch], max_sew_mm: f64) -> Plan fails { Error } {
+    let canvas = stitch_point(size)?
+    let events = Vec.new<Event>()
+    for op in operations {
+        match op {
+            .Underlay(band) => stitch_rows(mut events, band, .Vertical)?,
+            .Fill(band) => stitch_rows(mut events, band, .Horizontal)?,
+            .Satin(band) => stitch_rows(mut events, band, .Zigzag)?,
+            .Run(path) => {
+                if path.len() < 2 { fail Error { message: "a running path needs at least two vertices" } }
+                stitch_vertex(path[0])?
+                stitch_emit(mut events, .Jump(stitch_point(path[0])?))?
+                for i in 1..path.len() {
+                    stitch_vertex(path[i])?
+                    stitch_line(mut events, path[i - 1], path[i])?
+                }
+            },
+            .Sew(to) => stitch_emit(mut events, .Sew(stitch_point(to)?))?,
+            .Jump(to) => stitch_emit(mut events, .Jump(stitch_point(to)?))?,
+            .Change(rgb) => stitch_emit(mut events, .Change(rgb))?,
+            .Trim => stitch_emit(mut events, .Trim)?,
+        }
+    }
+    stitch_emit(mut events, .End)?
+    let work = Plan { width: canvas.x, height: canvas.y, initial, events: move events, warnings: [] }
+    validate_movements(work, max_sew_mm)?
+    work
+}
+
+test "absolute rounding retains coincident needle penetrations" {
+    assert grid(0.05)? == 1
+    assert grid(-0.15)? == -2
+    assert (try grid(std.f64.NAN)).is_err()
+    assert (try grid(std.f64.INFINITY)).is_err()
+    assert (try grid(std.f64.MAX)).is_err()
+    let ops: Vec<Stitch> = [.Sew(Mm { x: 0.06, y: 0.0 }), .Sew(Mm { x: 0.12, y: 0.0 }), .Sew(Mm { x: 0.18, y: 0.0 })]
+    let work = compose(Mm { x: 1.0, y: 1.0 }, 0, ops, 1.0)?
+    assert work.events.len() == 4
+    assert work.events[0] == Event.Sew(Point { x: 1, y: 0 })
+    assert work.events[1] == work.events[0]
+    assert work.events[2] == Event.Sew(Point { x: 2, y: 0 })
+    assert work.events[3] == Event.End
+}
+
+test "fixed sews obey both length and bounds after rounding" {
+    let small = Mm { x: 1.0, y: 1.0 }
+    let large = Mm { x: 2.0, y: 2.0 }
+    let outside: Vec<Stitch> = [.Sew(Mm { x: 1.06, y: 0.0 })]
+    assert (try compose(small, 0, outside, 2.0)).is_err()
+    assert (try compose(large, 0, outside, 1.0)).is_err()
+    let inside: Vec<Stitch> = [.Sew(Mm { x: 1.04, y: 0.0 })]
+    let work = compose(small, 0, inside, 1.0)?
+    assert work.events.len() == 2
+    assert work.events[0] == Event.Sew(Point { x: 10, y: 0 })
+    let diagonal: Vec<Stitch> = [.Sew(small)]
+    assert (try compose(small, 0, diagonal, 1.0)).is_err()
+}
+
+test "reject invalid geometry and excessive work before returning a plan" {
+    let origin = Mm { x: 0.0, y: 0.0 }
+    let size = Mm { x: 200.0, y: 200.0 }
+    let dense: Vec<Stitch> = [.Fill(StitchBand { min: origin, max: size, spacing: 0.1 }),
+        .Underlay(StitchBand { min: origin, max: size, spacing: 0.1 })]
+    assert (try compose(size, 0, dense, 3.0)).is_err()
+    let collapsed: Vec<Stitch> = [.Satin(StitchBand { min: origin, max: Mm { x: 0.04, y: 5.0 }, spacing: 0.5 })]
+    assert (try compose(size, 0, collapsed, 3.0)).is_err()
+    let invalid: Vec<Stitch> = [.Run([origin, Mm { x: std.f64.INFINITY, y: 0.0 }])]
+    assert (try compose(size, 0, invalid, 3.0)).is_err()
+    let jump: Vec<Stitch> = [.Jump(size), .Sew(size)]
+    let work = compose(size, 0, jump, 1.0)?
+    assert (try validate_movements(work, std.f64.NAN)).is_err()
+    work.events[0] = .Jump(Point { x: 2001, y: 2000 })
+    assert (try validate_movements(work, 1.0)).is_err()
+}
+
+test "a planned trim and repeated thread stay on their sides of the jump" {
+    for cuts in 0..2 {
+        let ops: Vec<Stitch> = [.Jump(Mm { x: 9.0, y: 5.0 }), .Sew(Mm { x: 10.04, y: 5.0 })]
+        if cuts == 1 { ops.push(.Trim) }
+        ops.push(.Jump(Mm { x: 35.06, y: 5.0 }))
+        ops.push(.Change(255))
+        ops.push(.Sew(Mm { x: 36.0, y: 5.0 }))
+        ops.push(.Change(0))
+        ops.push(.Sew(Mm { x: 37.0, y: 5.0 }))
+        let work = compose(Mm { x: 40.0, y: 10.0 }, 0, ops, 1.0)?
+        assert work.initial == 0
+        assert work.events.len() == 8 + cuts
+        assert work.events[0] == Event.Jump(Point { x: 90, y: 50 })
+        assert work.events[1] == Event.Sew(Point { x: 100, y: 50 })
+        if cuts == 1 { assert work.events[2] == Event.Trim }
+        assert work.events[2 + cuts] == Event.Jump(Point { x: 351, y: 50 })
+        assert work.events[3 + cuts] == Event.Change(255)
+        assert work.events[4 + cuts] == Event.Sew(Point { x: 360, y: 50 })
+        assert work.events[5 + cuts] == Event.Change(0)
+        assert work.events[6 + cuts] == Event.Sew(Point { x: 370, y: 50 })
+        assert work.events[7 + cuts] == Event.End
+    }
+}
+
+test "half millimeter fill spacing stays five steps at both sizes" {
+    for scale in 1..=2 {
+        let side = scale.to_f64() * 10.0
+        let size = Mm { x: side, y: side }
+        let ops: Vec<Stitch> = [.Fill(StitchBand { min: Mm { x: 0.0, y: 0.0 }, max: size, spacing: 0.5 })]
+        let work = compose(size, 0, ops, 3.0)?
+        let rows: i64 = 0
+        let last_y: i64 = -2
+        for event in work.events {
+            if event is .Sew(at) {
+                if at.y != last_y {
+                    assert at.y == last_y + 5
+                    last_y = at.y
+                    rows = rows + 1
+                }
+            }
+        }
+        assert rows == 20 * scale.to_i64()
+    }
+}
+
+test "compose foundation, fill, alternating satin and closed running outline twice" {
+    let origin = Mm { x: 0.0, y: 0.0 }
+    let corner = Mm { x: 10.0, y: 10.0 }
+    let size = Mm { x: 13.0, y: 10.0 }
+    let ops: Vec<Stitch> = [
+        .Underlay(StitchBand { min: origin, max: corner, spacing: 2.0 }),
+        .Fill(StitchBand { min: origin, max: corner, spacing: 0.5 }),
+        .Trim,
+        .Satin(StitchBand { min: Mm { x: 11.0, y: 0.0 }, max: size, spacing: 0.5 }),
+        .Trim,
+        .Run([origin, Mm { x: 10.0, y: 0.0 }, corner, Mm { x: 0.0, y: 10.0 }, origin]),
+    ]
+    let work = compose(size, 0, ops, 3.0)?
+    let repeat = compose(size, 0, ops, 3.0)?
+    assert work.events.len() == repeat.events.len()
+    for i in 0..work.events.len() { assert work.events[i] == repeat.events[i] }
+    let jumps = Vec.new<u64>()
+    for i in 0..work.events.len() {
+        if work.events[i] is .Jump(_) { jumps.push(i) }
+    }
+    assert jumps.len() == 4
+    assert work.events[jumps[0]] == Event.Jump(Point { x: 10, y: 0 })
+    assert work.events[jumps[0] + 1] == Event.Sew(Point { x: 10, y: 25 })
+    assert work.events[jumps[1] - 1] == Event.Sew(Point { x: 90, y: 100 })
+    assert work.events[jumps[1]] == Event.Jump(Point { x: 0, y: 3 })
+    assert work.events[jumps[1] + 1] == Event.Sew(Point { x: 25, y: 3 })
+    assert work.events[jumps[2] - 2] == Event.Sew(Point { x: 0, y: 98 })
+    assert work.events[jumps[2] - 1] == Event.Trim
+    assert work.events[jumps[2]] == Event.Jump(Point { x: 110, y: 3 })
+    let satin = jumps[2] + 1
+    for i in 0..21 {
+        let x: i64 = if i % 2 == 0 { 110 } else { 130 }
+        let y: i64 = if i == 0 { 3 } else { 3 + (i.to_i64() - 1) * 5 }
+        assert work.events[satin + i] == Event.Sew(Point { x, y })
+    }
+    assert work.events[satin + 21] == Event.Trim
+    let outline = jumps[3]
+    assert work.events[outline] == Event.Jump(Point { x: 0, y: 0 })
+    assert work.events[outline + 4] == Event.Sew(Point { x: 100, y: 0 })
+    assert work.events[outline + 8] == Event.Sew(Point { x: 100, y: 100 })
+    assert work.events[outline + 12] == Event.Sew(Point { x: 0, y: 100 })
+    assert work.events[outline + 16] == Event.Sew(Point { x: 0, y: 0 })
+    assert work.events[outline + 17] == Event.End
+}

@@ -1,0 +1,30 @@
+namespace magnolia
+
+fn dst_test_plan(move events: Vec<Event>) -> Plan {
+    Plan { width: 2000, height: 2000, initial: 0x123abc, events, warnings: [] }
+}
+
+test "DST preserves repeated stops, stationary stitches and both signed extremes" {
+    let p = Point { x: 121, y: 121 }
+    let origin = Point { x: 0, y: 0 }
+    let result = dst(dst_test_plan([.Sew(p), .Sew(p), .Change(0x123abc), .Sew(origin), .End]))?
+    assert result.threads == "#123ABC\n#123ABC\n"
+    let expected: Vec<u8> = [0x55, 0x55, 0x17, 0, 0, 3, 0, 0, 0xc3, 0xaa, 0xaa, 0x2b, 0, 0, 0xf3]
+    assert result.bytes.len() == 512 + expected.len()
+    for i in 0..expected.len() { assert result.bytes[512 + i] == expected[i] }
+}
+
+test "DST rejects unsupported movements and malformed plans" {
+    let origin = Point { x: 0, y: 0 }
+    let far = Point { x: 122, y: 0 }
+    assert (try dst(dst_test_plan([.Sew(far), .End]))).is_err()
+    assert (try dst(dst_test_plan([.Jump(far), .Sew(origin), .End]))).is_err()
+    assert (try dst(dst_test_plan([.Jump(Point { x: -1, y: 0 }), .End]))).is_err()
+    assert (try dst(dst_test_plan([.Sew(origin)]))).is_err()
+    assert (try dst(dst_test_plan([.End, .End]))).is_err()
+    assert (try dst(dst_test_plan([.Change(0x1000000), .End]))).is_err()
+    assert (try dst(dst_test_plan([.Trim, .End]))).is_err()
+    assert (try dst(dst_test_plan([.Trim, .Jump(origin), .End]))).is_err()
+    assert (try dst(dst_test_plan([.Jump(origin), .Jump(far), .End]))).is_err()
+    assert (try dst(dst_test_plan([.Jump(origin), .Trim, .Jump(far), .End]))).is_err()
+}

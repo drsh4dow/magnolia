@@ -1,0 +1,401 @@
+namespace magnolia
+
+/// Return the editable region index at a zero-based source pixel.
+pub fn select(design: Design, x: u64, y: u64) -> u64 fails { Error } {
+    if x >= design.width || y >= design.height {
+        fail Error { message: "pixel ($x, $y) outside the design" }
+    }
+    let label = design.labels[y * design.width + x]
+    if label == 0 { fail Error { message: "pixel ($x, $y) is bare fabric" } }
+    label.to_u64() - 1
+}
+
+priv fn trace_rgb(pixels: [u8], i: u64) -> u32 {
+    pixels[i].to_u32() * 65536 + pixels[i + 1].to_u32() * 256 + pixels[i + 2].to_u32()
+}
+
+priv fn trace_blend(channel: u8, alpha: u32, matte: u32) -> u32 {
+    (channel.to_u32() * alpha + (matte % 256) * (255 - alpha) + 127) / 255
+}
+
+// Only a uniformly opaque perimeter provides evidence for a colored matte.
+priv fn trace_border(raster: Raster) -> Option<u32> {
+    let color = trace_rgb(raster.pixels, 0)
+    for y in 0..raster.height {
+        let x = 0u64
+        while x < raster.width {
+            let i = (y * raster.width + x) * 4
+            if raster.pixels[i + 3] != 255 || trace_rgb(raster.pixels, i) != color {
+                return .None
+            }
+            if x == 0 && y > 0 && y + 1 < raster.height && raster.width > 1 {
+                x = raster.width - 1
+            } else { x = x + 1 }
+        }
+    }
+    .Some(color)
+}
+
+priv fn trace_hex(color: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let result = "#"
+    let scale = 1048576u32
+    while scale > 0 {
+        let digit = (color / scale % 16).to_u64()
+        result.push(digits[digit..digit + 1])
+        scale = scale / 16
+    }
+    result
+}
+
+// Reserve one label outside the region budget while flooding the grid.
+priv const TRACE_PENDING: u32 = 4294967295
+
+// Compare neighbors, not the seed. A long ramp can span the entire gamut.
+priv fn trace_close(a: u32, b: u32) -> bool {
+    let x = a
+    let y = b
+    for channel in 0..3 {
+        if x % 256 > y % 256 + 24 || y % 256 > x % 256 + 24 { return false }
+        x = x / 256
+        y = y / 256
+    }
+    true
+}
+
+priv fn trace_visit(mut design: Design, mut queue: Vec<u64>, label: u32, color: u32, index: u64) {
+    if design.labels[index] != TRACE_PENDING { return }
+    let sample = design.samples[index]
+    if color == sample || (label != 0 && trace_close(color, sample)) {
+        design.labels[index] = label
+        queue.push(index)
+    }
+}
+
+// A zero label floods only exact background matches. Other floods keep
+// the mean as a flat thread candidate and retain every local tone separately.
+priv fn trace_flood(mut design: Design, mut queue: Vec<u64>, seed: u64, label: u32) {
+    let width = design.width
+    let count = design.labels.len()
+    queue.clear()
+    queue.push(seed)
+    design.labels[seed] = label
+    let low = Corner { x: width, y: design.height }
+    let high = Corner { x: 0, y: 0 }
+    let red = 0u64
+    let green = 0u64
+    let blue = 0u64
+    let head = 0u64
+    while head < queue.len() {
+        let p = queue[head]
+        head = head + 1
+        let x = p % width
+        let y = p / width
+        let c = design.samples[p]
+        if label == 0 { design.samples[p] = 0 } else {
+            low.x = std.num.min(low.x, x)
+            low.y = std.num.min(low.y, y)
+            high.x = std.num.max(high.x, x + 1)
+            high.y = std.num.max(high.y, y + 1)
+            red = red + (c / 65536).to_u64()
+            green = green + (c / 256 % 256).to_u64()
+            blue = blue + (c % 256).to_u64()
+        }
+        if x > 0 { trace_visit(mut design, mut queue, label, c, p - 1) }
+        if x + 1 < width { trace_visit(mut design, mut queue, label, c, p + 1) }
+        if p >= width { trace_visit(mut design, mut queue, label, c, p - width) }
+        if p + width < count { trace_visit(mut design, mut queue, label, c, p + width) }
+    }
+    if label != 0 {
+        let area = queue.len()
+        let r = (red + area / 2) / area
+        let g = (green + area / 2) / area
+        let b = (blue + area / 2) / area
+        let color = (r * 65536 + g * 256 + b).to_u32()
+        design.regions.push(Region { min: low, max: high, color, area, boundaries: [] })
+    }
+}
+
+/// Trace a straight-alpha canvas without choosing a physical sewing scale.
+pub fn trace(raster: Raster) -> Design fails { Error } {
+    let limits = DecodeLimits {}
+    let width = raster.width
+    let height = raster.height
+    if width == 0 || height == 0 || width > limits.axis || height > limits.axis || width * height > limits.pixels {
+        fail Error { message: "invalid raster size: maximum ${limits.axis} per axis and ${limits.pixels} pixels" }
+    }
+    let count = width * height
+    if raster.pixels.len() != 4 * count {
+        fail Error { message: "expected ${4 * count} RGBA bytes for ${width}x${height} raster" }
+    }
+    let border = trace_border(raster)
+    let matte = border ?? 16777215u32
+    let opaque = true
+    let solid = true
+    let design = Design {
+        width, height, labels: Vec.with_capacity<u32>(count), samples: Vec.with_capacity<u32>(count),
+        regions: [], edges: [], warnings: []
+    }
+    for p in 0..count {
+        let i = p * 4
+        let alpha = raster.pixels[i + 3].to_u32()
+        if alpha != 255 { opaque = false }
+        if alpha == 0 {
+            design.labels.push(0)
+            design.samples.push(0)
+            continue
+        }
+        let c = if alpha == 255 { trace_rgb(raster.pixels, i) } else {
+            let r = trace_blend(raster.pixels[i], alpha, matte / 65536)
+            let g = trace_blend(raster.pixels[i + 1], alpha, matte / 256)
+            let b = trace_blend(raster.pixels[i + 2], alpha, matte)
+            r * 65536 + g * 256 + b
+        }
+        if c != matte { solid = false }
+        design.labels.push(TRACE_PENDING)
+        design.samples.push(c)
+    }
+    let remove_background = opaque && border.is_some() && !solid
+    if opaque && !remove_background {
+        design.warnings.push("ambiguous background on ${width}x${height} canvas: kept all $count pixels; matte ${trace_hex(matte)}")
+    }
+    trace_regions(mut design, remove_background)?
+    trace_boundaries(mut design)?
+    design
+}
+
+priv fn trace_regions(mut design: Design, remove_background: bool) fails { Error } {
+    let queue: Vec<u64> = []
+    if remove_background { trace_flood(mut design, mut queue, 0, 0) }
+    for p in 0..design.labels.len() {
+        if design.labels[p] == TRACE_PENDING {
+            if design.regions.len() >= 65536 {
+                fail Error { message: "tracing exceeds 65536 regions; simplify the artwork or reduce image noise" }
+            }
+            let label = design.regions.len().to_u32() + 1
+            trace_flood(mut design, mut queue, p, label)
+        }
+    }
+}
+
+// Index unit segments by their upper or left endpoint. Both incident regions
+// reuse the same ID, with opposite traversal signs in their boundary loops.
+@derive(Copy)
+priv struct TraceVertex { east: u32 = 0, south: u32 = 0, walked_east: bool = false }
+
+@derive(Copy, Eq)
+priv enum TraceHeading { East, South, West, North }
+
+priv fn trace_at(design: Design, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= design.width.to_i64() || y >= design.height.to_i64() { return 0 }
+    design.labels[y.to_u64() * design.width + x.to_u64()]
+}
+
+// Keep the region on the right. At a diagonal pinch, turn left to separate
+// a hole from the outer loop instead of drawing a figure eight.
+priv fn trace_turn(design: Design, label: u32, at: Corner, heading: TraceHeading) -> TraceHeading {
+    let x = at.x.to_i64()
+    let y = at.y.to_i64()
+    match heading {
+        .East => if trace_at(design, x, y - 1) == label { .North }
+                 else if trace_at(design, x, y) == label { .East } else { .South },
+        .South => if trace_at(design, x, y) == label { .East }
+                  else if trace_at(design, x - 1, y) == label { .South } else { .West },
+        .West => if trace_at(design, x - 1, y) == label { .South }
+                 else if trace_at(design, x - 1, y - 1) == label { .West } else { .North },
+        .North => if trace_at(design, x - 1, y - 1) == label { .West }
+                  else if trace_at(design, x, y - 1) == label { .North } else { .East },
+    }
+}
+
+priv fn trace_loop(mut design: Design, mut vertices: Vec<TraceVertex>, label: u32, start: Corner) -> Boundary fails { Error } {
+    let edges: Vec<i64> = []
+    let signed_area = 0i64
+    let at = start
+    let heading = TraceHeading.East
+    loop {
+        let next = match heading {
+            .East => Corner { x: at.x + 1, y: at.y },
+            .South => Corner { x: at.x, y: at.y + 1 },
+            .West => Corner { x: at.x - 1, y: at.y },
+            .North => Corner { x: at.x, y: at.y - 1 },
+        }
+        let forward = heading is .East | .South
+        let a = if forward { at } else { next }
+        let b = if forward { next } else { at }
+        let index = a.y * (design.width + 1) + a.x
+        let vertical = a.x == b.x
+        let id = if vertical { vertices[index].south } else { vertices[index].east }
+        if id == 0 {
+            if design.edges.len() >= 1000000 {
+                fail Error { message: "tracing exceeds 1000000 boundary edges; simplify or downsample the artwork" }
+            }
+            design.edges.push(Edge { a, b })
+            id = design.edges.len().to_u32()
+            if vertical { vertices[index].south = id } else { vertices[index].east = id }
+        }
+        if heading == .East { vertices[index].walked_east = true }
+        edges.push(if forward { id.to_i64() } else { -id.to_i64() })
+        signed_area = signed_area + at.x.to_i64() * (next.y.to_i64() - at.y.to_i64())
+        at = next
+        heading = trace_turn(design, label, at, heading)
+        if at == start && heading == .East { break }
+    }
+    Boundary { edges, hole: signed_area < 0 }
+}
+
+priv fn trace_boundaries(mut design: Design) fails { Error } {
+    let stride = design.width + 1
+    let vertices = [TraceVertex {} for i in 0..stride * (design.height + 1)]
+    // Every closed loop has at least one eastbound side (a pixel top).
+    for y in 0..design.height {
+        for x in 0..design.width {
+            let p = y * design.width + x
+            let label = design.labels[p]
+            if label == 0 || (y > 0 && design.labels[p - design.width] == label) { continue }
+            if vertices[y * stride + x].walked_east { continue }
+            let boundary = trace_loop(mut design, mut vertices, label, Corner { x, y })?
+            design.regions[label.to_u64() - 1].boundaries.push(move boundary)
+        }
+    }
+}
+
+test "trace ignores hidden RGB and blends partial coverage over white" {
+    let image = Raster { width: 3, height: 1, pixels: [30,80,200,0, 0,0,0,128, 0,0,0,255] }
+    let d = trace(image)?
+    assert d.samples[0] == 0 && d.samples[1] == 8355711 && d.samples[2] == 0
+    assert (try select(d, 0, 0)).is_err()
+    assert (try select(d, 3, 0)).is_err()
+    assert select(d, 1, 0)? != select(d, 2, 0)?
+}
+
+test "trace removes the opaque perimeter but not a matching enclosed highlight" {
+    let pixels: Vec<u8> = []
+    for y in 0..5 {
+        for x in 0..5 {
+            let white = x == 0 || x == 4 || y == 0 || y == 4 || (x == 2 && y == 2)
+            let c = if white { 255u8 } else { 0u8 }
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(255)
+        }
+    }
+    let d = trace(Raster { width: 5, height: 5, pixels })?
+    assert d.warnings.is_empty()
+    assert d.labels[0] == 0 && d.samples[0] == 0
+    let ring = select(d, 1, 1)?
+    let dot = select(d, 2, 2)?
+    assert d.regions[ring].area == 8 && d.regions[ring].color == 0
+    assert d.regions[dot].area == 1 && d.regions[dot].color == 16777215
+    assert d.edges.len() == 16
+    assert d.regions[ring].boundaries.len() == 2
+    assert d.regions[dot].boundaries.len() == 1
+    for loop_ref in d.regions[ring].boundaries {
+        if loop_ref.hole {
+            assert loop_ref.edges.len() == 4
+            for id in loop_ref.edges { assert d.regions[dot].boundaries[0].edges.contains(-id) }
+        } else { assert loop_ref.edges.len() == 12 }
+    }
+}
+
+test "trace keeps a full ramp editable and warns when opaque borders differ" {
+    let pixels: Vec<u8> = []
+    for x in 0..256 {
+        pixels.push(x.to_u8())
+        pixels.push(0)
+        pixels.push(0)
+        pixels.push(255)
+    }
+    let d = trace(Raster { width: 256, height: 1, pixels })?
+    assert d.regions.len() == 1 && d.regions[0].color == 8388608
+    assert d.samples[100] == 6553600 && d.samples[255] == 16711680
+    assert d.warnings.len() == 1 && d.warnings[0].contains("#FFFFFF")
+    assert d.warnings[0].contains("256 pixels")
+}
+
+test "trace uses the uniform perimeter as a matte for partial coverage" {
+    let pixels: Vec<u8> = []
+    for i in 0..9 {
+        pixels.push(if i == 4 { 0 } else { 255 })
+        pixels.push(if i == 4 { 255 } else { 0 })
+        pixels.push(0)
+        pixels.push(if i == 4 { 128 } else { 255 })
+    }
+    let d = trace(Raster { width: 3, height: 3, pixels })?
+    assert d.samples[4] == 8355840
+    assert d.samples[0] == 16711680
+}
+
+test "trace keeps local variation together on either side of a narrow gap" {
+    let pixels = Vec.with_capacity<u8>(2000000)
+    for y in 0..500 {
+        for x in 0..1000 {
+            pixels.push((x / 5).to_u8())
+            pixels.push((y / 2).to_u8())
+            pixels.push(((x * y) % 20).to_u8())
+            pixels.push(if x == 500 { 0 } else { 255 })
+        }
+    }
+    let d = trace(Raster { width: 1000, height: 500, pixels })?
+    assert d.regions.len() == 2 && d.edges.len() == 3998
+    assert d.regions[0].area == 250000 && d.regions[1].area == 249500
+    assert d.regions[0].max == Corner { x: 500, y: 500 }
+    assert d.regions[1].min == Corner { x: 501, y: 0 }
+    assert (try select(d, 500, 200)).is_err()
+    let right = select(d, 501, 200)?
+    d.regions[right].direction = .Horizontal
+    assert d.regions[1].direction == .Horizontal && d.regions[0].direction == .Auto
+}
+
+test "trace rejects malformed rasters before indexing or allocating" {
+    assert (try trace(Raster { width: 1, height: 1, pixels: [1] })).is_err()
+    assert (try trace(Raster { width: 0, height: 1, pixels: [] })).is_err()
+    assert (try trace(Raster { width: 4096, height: 4096, pixels: [] })).is_err()
+}
+
+test "trace closes oriented unit loops for every three by three mask" {
+    for mask in 0u64..512 {
+        let pixels: Vec<u8> = []
+        let bits = mask
+        // Add a bare column so even the full mask has explicit transparency.
+        for i in 0..12 {
+            let filled = i % 4 != 3 && bits % 2 == 1
+            if i % 4 != 3 { bits = bits / 2 }
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(0)
+            pixels.push(if filled { 255 } else { 0 })
+        }
+        let d = trace(Raster { width: 4, height: 3, pixels })?
+        if mask == 17 { assert d.regions.len() == 2 }
+        if mask == 494 { assert d.regions.len() == 1 && d.regions[0].boundaries.len() == 2 }
+        for shape in d.regions {
+            let area = 0i64
+            let outers = 0u64
+            for path in shape.boundaries {
+                let start = Corner { x: 0, y: 0 }
+                let end = start
+                let twice = 0i64
+                for i in 0..path.edges.len() {
+                    let id = path.edges[i]
+                    let number = if id > 0 { id } else { -id }
+                    let e = d.edges[number.to_u64() - 1]
+                    let a = if id > 0 { e.a } else { e.b }
+                    let b = if id > 0 { e.b } else { e.a }
+                    let dx = b.x.to_i64() - a.x.to_i64()
+                    let dy = b.y.to_i64() - a.y.to_i64()
+                    assert dx * dx + dy * dy == 1
+                    if i == 0 { start = a } else { assert end == a }
+                    end = b
+                    twice = twice + (a.x * b.y).to_i64() - (b.x * a.y).to_i64()
+                }
+                assert end == start && twice != 0
+                assert path.hole == (twice < 0)
+                if !path.hole { outers = outers + 1 }
+                area = area + twice / 2
+            }
+            assert outers == 1 && area == shape.area.to_i64()
+        }
+    }
+}
