@@ -18,20 +18,24 @@ priv fn trace_blend(channel: u8, alpha: u32, matte: u32) -> u32 {
     (channel.to_u32() * alpha + (matte % 256) * (255 - alpha) + 127) / 255
 }
 
-// Only a uniformly opaque perimeter provides evidence for a colored matte.
-priv fn trace_border(raster: Raster) -> Option<u32> {
+priv fn trace_perimeter(width: u64, height: u64) -> Vec<u64> {
+    let edge: Vec<u64> = []
+    for x in 0..width {
+        edge.push(x)
+        if height > 1 { edge.push((height - 1) * width + x) }
+    }
+    for y in 1..height - 1 {
+        edge.push(y * width)
+        if width > 1 { edge.push(y * width + width - 1) }
+    }
+    edge
+}
+
+// Partial coverage blends over a color only when the entire border agrees.
+priv fn trace_border(raster: Raster, edge: [u64]) -> Option<u32> {
     let color = trace_rgb(raster.pixels, 0)
-    for y in 0..raster.height {
-        let x = 0u64
-        while x < raster.width {
-            let i = (y * raster.width + x) * 4
-            if raster.pixels[i + 3] != 255 || trace_rgb(raster.pixels, i) != color {
-                return .None
-            }
-            if x == 0 && y > 0 && y + 1 < raster.height && raster.width > 1 {
-                x = raster.width - 1
-            } else { x = x + 1 }
-        }
+    for p in edge {
+        if raster.pixels[p * 4 + 3] != 255 || trace_rgb(raster.pixels, p * 4) != color { return .None }
     }
     .Some(color)
 }
@@ -51,32 +55,184 @@ priv fn trace_hex(color: u32) -> str {
 // Reserve one label outside the region budget while flooding the grid.
 priv const TRACE_PENDING: u32 = 4294967295
 
-// Compare neighbors, not the seed. A long ramp can span the entire gamut.
-priv fn trace_close(a: u32, b: u32) -> bool {
+priv fn trace_close(a: u32, b: u32, limit: u32) -> bool {
     let x = a
     let y = b
     for channel in 0..3 {
-        if x % 256 > y % 256 + 24 || y % 256 > x % 256 + 24 { return false }
+        if x % 256 > y % 256 + limit || y % 256 > x % 256 + limit { return false }
         x = x / 256
         y = y / 256
     }
     true
 }
 
-priv fn trace_visit(mut design: Design, mut queue: Vec<u64>, label: u32, color: u32, index: u64) {
+@derive(Copy)
+priv struct TraceRange { color: u32, tolerance: u32 }
+
+// Median channels resist a subject that touches a small part of the edge.
+priv fn trace_matte(samples: [u32], edge: [u64], uniform: Option<u32>) -> Option<TraceRange> {
+    if uniform is .Some(color) { return .Some(TraceRange { color, tolerance: 0 }) }
+    let color = 0u32
+    let scale = 65536u32
+    for channel in 0..3 {
+        let counts = Vec.filled<u64>(256, 0)
+        for p in edge { counts[(samples[p] / scale % 256).to_u64()] += 1 }
+        let sum = 0u64
+        for i in 0..256 {
+            sum += counts[i]
+            if sum > edge.len() / 2 {
+                color += i.to_u32() * scale
+                break
+            }
+        }
+        scale = scale / 256
+    }
+    let near = 0u64
+    let broad = 0u64
+    for p in edge {
+        if trace_close(samples[p], color, 12) { near += 1 }
+        if trace_close(samples[p], color, 24) { broad += 1 }
+    }
+    // Allow a wider paper shade only when the entire edge fits that range.
+    if near * 100 >= edge.len() * 85 { return .Some(TraceRange { color, tolerance: 12 }) }
+    if broad == edge.len() { return .Some(TraceRange { color, tolerance: 24 }) }
+    // A portrait can interrupt one side of a pale backdrop.
+    if broad * 4 >= edge.len() * 3 && trace_close(color, 0xffffff, 32) {
+        return .Some(TraceRange { color, tolerance: 32 })
+    }
+    .None
+}
+
+priv fn trace_visit(mut design: Design, mut queue: Vec<u64>, label: u32, target: TraceRange, index: u64) {
     if design.labels[index] != TRACE_PENDING { return }
     let sample = design.samples[index]
-    if color == sample || (label != 0 && trace_close(color, sample)) {
+    if target.color == sample || trace_close(target.color, sample, target.tolerance) {
         design.labels[index] = label
         queue.push(index)
     }
 }
 
-// A zero label floods only exact background matches. Other floods keep
-// the mean as a flat thread candidate and retain every local tone separately.
+priv fn trace_neighbors(mut design: Design, mut queue: Vec<u64>, label: u32, target: TraceRange, p: u64) {
+    let width = design.width
+    let x = p % width
+    if x > 0 { trace_visit(mut design, mut queue, label, target, p - 1) }
+    if x + 1 < width { trace_visit(mut design, mut queue, label, target, p + 1) }
+    if p >= width { trace_visit(mut design, mut queue, label, target, p - width) }
+    if p + width < design.labels.len() { trace_visit(mut design, mut queue, label, target, p + width) }
+}
+
+// A lone speck on a noisy fill is weak evidence of a separate subject.
+priv fn trace_subject(design: Design, target: TraceRange) -> bool {
+    let contrast = std.num.max(24, target.tolerance * 2)
+    for p in 0..design.samples.len() {
+        if trace_close(design.samples[p], target.color, contrast) { continue }
+        if target.tolerance == 0 { return true }
+        if p % design.width > 0 && !trace_close(design.samples[p - 1], target.color, contrast) { return true }
+        if p >= design.width && !trace_close(design.samples[p - design.width], target.color, contrast) { return true }
+    }
+    false
+}
+
+// Flood from every matching edge pixel against a fixed reference. Comparing
+// neighbors instead could walk straight across a gradual change of tone.
+priv fn trace_background(mut design: Design, edge: [u64], uniform: Option<u32>) -> bool {
+    if design.width < 3 || design.height < 3 { return false }
+    let candidate = trace_matte(design.samples, edge, uniform)
+    if candidate is .Some(target) {
+        let queue: Vec<u64> = []
+        for p in edge { trace_visit(mut design, mut queue, 0, target, p) }
+        let head = 0u64
+        while head < queue.len() {
+            let p = queue[head]
+            trace_neighbors(mut design, mut queue, 0, target, p)
+            head += 1
+        }
+        // A narrow, nonuniform frame may be an intentional part of the art.
+        let count = design.labels.len()
+        if queue.len() < count && (uniform.is_some() || queue.len() * 5 >= count) && trace_subject(design, target) {
+            for p in queue { design.samples[p] = 0 }
+            return true
+        }
+        for p in queue { design.labels[p] = TRACE_PENDING }
+    }
+    false
+}
+
+priv const TRACE_FAINT_ALPHA: u8 = 12
+
+priv fn trace_faint(mut design: Design, rgba: [u8], mut queue: Vec<u64>, p: u64) {
+    if design.labels[p] != 0 && rgba[p * 4 + 3] <= TRACE_FAINT_ALPHA {
+        design.labels[p] = 0
+        design.samples[p] = 0
+        queue.push(p)
+    }
+}
+
+// Only exterior haze is expendable. Keep faint enclosed details.
+priv fn trace_halo(mut design: Design, rgba: [u8], edge: [u64]) {
+    let w = design.width
+    let queue: Vec<u64> = []
+    for p in edge { trace_faint(mut design, rgba, mut queue, p) }
+    let head = 0u64
+    while head < queue.len() {
+        let p = queue[head]
+        head += 1
+        if p % w > 0 { trace_faint(mut design, rgba, mut queue, p - 1) }
+        if p % w + 1 < w { trace_faint(mut design, rgba, mut queue, p + 1) }
+        if p >= w { trace_faint(mut design, rgba, mut queue, p - w) }
+        if p + w < design.labels.len() { trace_faint(mut design, rgba, mut queue, p + w) }
+    }
+}
+
+// Read an immutable neighborhood so the result cannot depend on scan order.
+// Leave flat strokes, subtle changes and partial coverage alone.
+priv fn trace_denoise(mut design: Design, rgba: [u8]) -> bool {
+    let changed = 0u64
+    let opaque = 0u64
+    let filtered = design.samples.clone()
+    let w = design.width
+    for y in 0..design.height {
+        for x in 0..w {
+            let p = y * w + x
+            if design.labels[p] == 0 || rgba[p * 4 + 3] != 255 { continue }
+            opaque += 1
+            let c = design.samples[p]
+            let supported = false
+            let count = 0u32
+            let r = 0u32
+            let g = 0u32
+            let b = 0u32
+            for row in std.num.max(y, 1) - 1..std.num.min(y + 2, design.height) {
+                for col in std.num.max(x, 1) - 1..std.num.min(x + 2, w) {
+                    let q = row * w + col
+                    if design.labels[q] == 0 || rgba[q * 4 + 3] != 255 { continue }
+                    let sample = design.samples[q]
+                    if sample == c && q != p && (x == col || y == row) { supported = true }
+                    if !trace_close(sample, c, 56) { continue }
+                    count += 1
+                    r += sample >> 16
+                    g += (sample >> 8) & 255
+                    b += sample & 255
+                }
+            }
+            if !supported && count >= 3 {
+                let m = count / 2
+                let mean = ((r + m) / count) * 65536 + ((g + m) / count) * 256 + (b + m) / count
+                if !trace_close(c, mean, 6) {
+                    filtered[p] = mean
+                    changed += 1
+                }
+            }
+        }
+    }
+    // Sparse outliers on clean art are often small features or antialiasing.
+    if changed == 0 || changed * 8 < opaque { return false }
+    design.samples = move filtered
+    true
+}
+
 priv fn trace_flood(mut design: Design, mut queue: Vec<u64>, seed: u64, label: u32) {
     let width = design.width
-    let count = design.labels.len()
     queue.clear()
     queue.push(seed)
     design.labels[seed] = label
@@ -92,28 +248,21 @@ priv fn trace_flood(mut design: Design, mut queue: Vec<u64>, seed: u64, label: u
         let x = p % width
         let y = p / width
         let c = design.samples[p]
-        if label == 0 { design.samples[p] = 0 } else {
-            low.x = std.num.min(low.x, x)
-            low.y = std.num.min(low.y, y)
-            high.x = std.num.max(high.x, x + 1)
-            high.y = std.num.max(high.y, y + 1)
-            red = red + (c / 65536).to_u64()
-            green = green + (c / 256 % 256).to_u64()
-            blue = blue + (c % 256).to_u64()
-        }
-        if x > 0 { trace_visit(mut design, mut queue, label, c, p - 1) }
-        if x + 1 < width { trace_visit(mut design, mut queue, label, c, p + 1) }
-        if p >= width { trace_visit(mut design, mut queue, label, c, p - width) }
-        if p + width < count { trace_visit(mut design, mut queue, label, c, p + width) }
+        low.x = std.num.min(low.x, x)
+        low.y = std.num.min(low.y, y)
+        high.x = std.num.max(high.x, x + 1)
+        high.y = std.num.max(high.y, y + 1)
+        red = red + (c / 65536).to_u64()
+        green = green + (c / 256 % 256).to_u64()
+        blue = blue + (c % 256).to_u64()
+        trace_neighbors(mut design, mut queue, label, TraceRange { color: c, tolerance: 24 }, p)
     }
-    if label != 0 {
-        let area = queue.len()
-        let r = (red + area / 2) / area
-        let g = (green + area / 2) / area
-        let b = (blue + area / 2) / area
-        let color = (r * 65536 + g * 256 + b).to_u32()
-        design.regions.push(Region { min: low, max: high, color, area, boundaries: [] })
-    }
+    let area = queue.len()
+    let r = (red + area / 2) / area
+    let g = (green + area / 2) / area
+    let b = (blue + area / 2) / area
+    let color = (r * 65536 + g * 256 + b).to_u32()
+    design.regions.push(Region { min: low, max: high, color, area, boundaries: [] })
 }
 
 /// Trace a straight-alpha canvas without choosing a physical sewing scale.
@@ -139,10 +288,12 @@ priv fn trace_canvas(raster: Raster) -> Design fails { Error } {
     let width = raster.width
     let height = raster.height
     let count = width * height
-    let border = trace_border(raster)
+    let edge = trace_perimeter(width, height)
+    let border = trace_border(raster, edge)
     let matte = border ?? 16777215u32
     let opaque = true
-    let solid = true
+    let faint = false
+    let strong = false
     let design = Design {
         width, height, labels: Vec.with_capacity<u32>(count), samples: Vec.with_capacity<u32>(count),
         regions: [], edges: [], warnings: []
@@ -151,8 +302,10 @@ priv fn trace_canvas(raster: Raster) -> Design fails { Error } {
         let i = p * 4
         let alpha = raster.pixels[i + 3].to_u32()
         if alpha != 255 { opaque = false }
+        if alpha > 0 && alpha <= TRACE_FAINT_ALPHA.to_u32() { faint = true }
+        if alpha >= 128 { strong = true }
         if alpha == 0 {
-            design.labels.push(0)
+            design.labels.push(TRACE_PENDING)
             design.samples.push(0)
             continue
         }
@@ -162,22 +315,28 @@ priv fn trace_canvas(raster: Raster) -> Design fails { Error } {
             let b = trace_blend(raster.pixels[i + 2], alpha, matte)
             r * 65536 + g * 256 + b
         }
-        if c != matte { solid = false }
         design.labels.push(TRACE_PENDING)
         design.samples.push(c)
     }
-    let remove_background = opaque && border.is_some() && !solid
-    if opaque && !remove_background {
+    if faint && strong { trace_halo(mut design, raster.pixels, edge) }
+    if !opaque {
+        for p in 0..count {
+            if raster.pixels[p * 4 + 3] == 0 { design.labels[p] = 0 }
+        }
+    }
+    if opaque && !trace_background(mut design, edge, border) {
         design.warnings.push("ambiguous background on ${width}x${height} canvas: kept all $count pixels; matte ${trace_hex(matte)}")
     }
-    trace_regions(mut design, remove_background)?
+    for pass in 0..2 {
+        if !trace_denoise(mut design, raster.pixels) { break }
+    }
+    trace_regions(mut design)?
     trace_boundaries(mut design)?
     design
 }
 
-priv fn trace_regions(mut design: Design, remove_background: bool) fails { Error } {
+priv fn trace_regions(mut design: Design) fails { Error } {
     let queue: Vec<u64> = []
-    if remove_background { trace_flood(mut design, mut queue, 0, 0) }
     for p in 0..design.labels.len() {
         if design.labels[p] == TRACE_PENDING {
             if design.regions.len() >= 65536 {
@@ -357,6 +516,135 @@ test "trace keeps local variation together on either side of a narrow gap" {
     let right = select(d, 501, 200)?
     d.regions[right].direction = .Horizontal
     assert d.regions[1].direction == .Horizontal && d.regions[0].direction == .Auto
+}
+
+test "noisy paper clears on both sides of an edge-to-edge stroke but not inside a ring" {
+    let pixels: Vec<u8> = []
+    for y in 0..13 {
+        for x in 0..13 {
+            let ring = x >= 2 && x <= 6 && y >= 4 && y <= 8 && (x == 2 || x == 6 || y == 4 || y == 8)
+            let paper = (240 + (x * 5 + y * 3) % 9).to_u8()
+            let c = if ring || x == 9 || (x == 0 && y == 0) { 22u8 } else { paper }
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(255)
+        }
+    }
+    let d = trace(Raster { width: 13, height: 13, pixels })?
+    assert d.warnings.is_empty()
+    assert d.labels[0] != 0 && d.labels[1] == 0 && d.labels[12] == 0
+    assert d.labels[6 * 13 + 8] == 0 && d.labels[6 * 13 + 10] == 0
+    assert d.regions[select(d, 9, 0)?].area == 13
+    assert d.regions[select(d, 4, 6)?].area == 9
+    assert d.regions[select(d, 2, 6)?].area == 16
+}
+
+test "ambiguous low contrast fills and a narrow opaque frame survive" {
+    for frame in 0..2 {
+        let pixels: Vec<u8> = []
+        for y in 0..32 {
+            for x in 0..32 {
+                let edge = x == 0 || y == 0 || x == 31 || y == 31
+                let c = if frame == 1 && !edge { 200u8 } else { (52 + x / 4).to_u8() }
+                pixels.push(c)
+                pixels.push(c)
+                pixels.push(c)
+                pixels.push(255)
+            }
+        }
+        let d = trace(Raster { width: 32, height: 32, pixels })?
+        assert d.warnings.len() == 1
+        for label in d.labels { assert label != 0 }
+        assert d.samples[0] == 0x343434 && d.samples[31] == 0x3b3b3b
+        if frame == 1 { assert d.samples[33] == 0xc8c8c8 }
+    }
+}
+
+test "a portrait can interrupt a pale backdrop along the bottom edge" {
+    let pixels: Vec<u8> = []
+    for y in 0..24 {
+        for x in 0..24 {
+            let c = if x >= 4 && x < 20 && y >= 9 { 30u8 } else { (215 + x + y / 2).to_u8() }
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(255)
+        }
+    }
+    let d = trace(Raster { width: 24, height: 24, pixels })?
+    assert d.regions.len() == 1 && d.regions[0].area == 16 * 15
+    assert d.labels[0] == 0 && d.labels[23] == 0 && d.labels[23 * 24 + 12] != 0
+}
+
+test "a sparse accent on a textured fill does not turn the fill into bare fabric" {
+    let pixels: Vec<u8> = []
+    for p in 0..81 {
+        let c = if p == 40 { 144u8 } else { (100 + p % 3).to_u8() }
+        pixels.push(c)
+        pixels.push(c)
+        pixels.push(c)
+        pixels.push(255)
+    }
+    let d = trace(Raster { width: 9, height: 9, pixels })?
+    assert d.warnings.len() == 1 && d.regions.len() == 2
+    assert d.regions[select(d, 0, 0)?].area == 80
+    assert d.samples[40] == 0x909090 && d.regions[select(d, 4, 4)?].area == 1
+}
+
+test "local noise merges without blending across a hard edge or erasing a thin line" {
+    let pixels: Vec<u8> = []
+    for y in 0..10 {
+        for x in 0..16 {
+            let c = if x == 3 { 0u8 } else if x < 8 { (64 + (x + y) % 2 * 32).to_u8() } else { 200u8 }
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(c)
+            pixels.push(255)
+        }
+    }
+    let d = trace(Raster { width: 16, height: 10, pixels })?
+    assert d.regions.len() == 4
+    assert d.regions[select(d, 3, 2)?].area == 10
+    assert d.regions[select(d, 4, 0)?].area == 40
+    assert d.samples[7] == 0x505050 && d.samples[8] == 0xc8c8c8
+}
+
+test "a partial alpha halo stays exact around an opaque fill" {
+    let pixels: Vec<u8> = []
+    for y in 0..9 {
+        for x in 0..9 {
+            let bare = x == 0 || y == 0 || x == 8 || y == 8
+            let halo = x == 1 || y == 1 || x == 7 || y == 7
+            pixels.push(if bare { 255 } else if halo { 0 } else { 90 })
+            pixels.push(if halo { 0 } else { 90 })
+            pixels.push(if halo { 0 } else { 90 })
+            pixels.push(if bare { 0 } else if halo { 128 } else { 255 })
+        }
+    }
+    let d = trace(Raster { width: 9, height: 9, pixels })?
+    assert d.warnings.is_empty() && d.regions.len() == 2
+    assert d.labels[0] == 0 && d.samples[0] == 0
+    assert d.samples[10] == 0x7f7f7f && d.regions[select(d, 1, 1)?].area == 24
+    assert d.samples[20] == 0x5a5a5a && d.regions[select(d, 2, 2)?].area == 25
+}
+
+test "faint exterior coverage clears without losing enclosed or translucent artwork" {
+    for opacity in [8u8, 255] {
+        let pixels: Vec<u8> = []
+        for y in 0..9 {
+            for x in 0..9 {
+                let center = x >= 2 && x <= 6 && y >= 2 && y <= 6
+                pixels.push(30)
+                pixels.push(30)
+                pixels.push(30)
+                pixels.push(if center && !(x == 4 && y == 4) { opacity } else { 8 })
+            }
+        }
+        let d = trace(Raster { width: 9, height: 9, pixels })?
+        assert (d.labels[0] == 0) == (opacity == 255)
+        assert d.labels[4 * 9 + 4] != 0
+    }
 }
 
 test "trace rejects malformed rasters before indexing or allocating" {
