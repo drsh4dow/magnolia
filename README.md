@@ -21,6 +21,29 @@ Magnolia prints the chosen width to stderr, for example `automatic width: --widt
 
 Warnings on stderr identify details that disappear on the 0.1 mm grid. Magnolia reports up to eight collapsed gap positions on each axis and gives locations for the first eight lost regions. Try a larger width if a gap closes or a region is too small to sew. Invalid jobs exit nonzero. Magnolia encodes the complete result before writing it and writes the DST thread list first. A failed thread-list write leaves the DST untouched. The two files are separate writes, so a later DST write failure can leave a new list beside an older DST.
 
+## Limit thread changes
+
+Use `--colors` to cap the number of spools. Use `--palette` to list the threads you have. You can give either option alone or combine them. Quote the list so your shell passes the `#` characters through.
+
+```sh
+./magnolia digitize examples/thread-budget/mug.png --width 80mm --colors 1 -o mono.pes
+./magnolia digitize examples/thread-budget/mug.png --palette "#75A6AD,#183E54,#FF522B" --colors 2 --width 80mm -o limited.dst
+```
+
+![Original mug, decoded black-thread plan, and decoded two-thread plan with a red heart](examples/thread-budget/preview.png)
+
+Left to right: [original PNG](examples/thread-budget/mug.png), [one thread](examples/thread-budget/mono.pes), and [two threads](examples/thread-budget/limited.pes). Both previews show stitches decoded from PES on white. Download the [DST files and thread lists](examples/thread-budget).
+
+The two blues cover most of this mug. Choosing the two largest colors would lose the red heart. Magnolia uses one blue at different densities and keeps the red. With one thread, it leaves the highlight bare and opens the rows across the heart. The monochrome mug needs seven trims to reach separate paths, but no thread changes.
+
+- `--colors` accepts a whole number from 1 to 200. It sets a ceiling. Magnolia can use fewer threads.
+- `--palette` accepts 1 to 200 comma-separated `#RRGGBB` values without spaces. Hex digits can use either case. Repeats count toward the input limit but identify one spool. The planner keeps the first occurrence of each color. A cap above the number of distinct entries permits every entry.
+- After the input path, give each option at most once, in any order. Invalid options leave the output files untouched.
+- Each used thread sews in one block. The palette does not prescribe the sewing order. PES 6 and the DST thread list contain the exact selected RGB values.
+- A one-thread budget uses black, or the darkest permitted thread. A palette containing only one distinct RGB value also gives a monochrome plan. The planner assumes light fabric. Pale thread can disappear against it. Test on your fabric before sewing the whole design.
+
+Automatic sizing uses the same thread budget. Keep your thread options unchanged when you replay the printed width.
+
 ## Example: Sunbird
 
 | Original PNG | Stitch preview |
@@ -55,7 +78,7 @@ The planner groups work by thread and looks for nearby paths it can enter from e
 - The decoder accepts up to 64 MiB of input, 4,096 pixels per side, and 129 MiB of decompressed scanlines. Tracing resamples canvases over 4 million pixels and reports the new dimensions.
 - Tracing allows 65,536 regions and 1 million distinct boundary edges. Highly textured or noisy images can exceed these limits.
 - Each canvas axis must round to at least one 0.1 mm step and measure at most 200 mm. Planning allows 64 million grid positions across all band bounding boxes and 200,000 events. Empty artwork or an image with no sewable detail fails.
-- Above 24 colors, small accents can share similar threads. The palette holds at most 200 threads, with priority for colors that cover more area. Magnolia reports any consolidation. The writers preserve the planned colors.
+- The default palette holds at most 200 threads. Above 24 colors, small accents can share similar threads. Magnolia reports when it combines default colors. The writers preserve the planned colors.
 
 ## Use the Blood API
 
@@ -75,6 +98,20 @@ fn digitize_pair(data: [u8]) -> (Vec<u8>, magnolia.Dst) fails { magnolia.Error }
 
 Call `magnolia.automatic_width_mm(design)?` for the same width the CLI would choose. Sizing may compare two stitch plans. Replan the same design to keep edits at another size. Read `Plan.warnings` for scale losses. To export identical sewing in both formats, pass the same plan to `magnolia.pes` and `magnolia.dst`. The latter returns `bytes` and `threads`. The [composition guide](docs/stitches.md) shows how to build a plan from underlay, fill, satin, and running stitches without an image.
 
+For a thread budget, pass the same `ThreadBudget` to both sizing and planning:
+
+```blood
+fn limited(design: magnolia.Design) -> magnolia.Plan fails { magnolia.Error } {
+	let budget = magnolia.ThreadBudget.Palette {
+		colors: [0x75A6AD, 0x183E54, 0xFF522B], limit: .Some(2),
+	}
+	let width = magnolia.automatic_width_mm_with_budget(design, budget)?
+	magnolia.plan_with_budget(design, width, budget)?
+}
+```
+
+Use `.Limit(1)` for black, `.Palette { colors: [0x14213D], limit: .None }` for a specific thread, or `.Automatic` for the original behavior. The planner works on a new stitch grid. It does not change your design, direction edits, or a plan you already composed.
+
 ## Verify the output
 
 ```sh
@@ -85,8 +122,11 @@ uv run tools/check_png.py
 uv run tools/check_pes.py
 uv run tools/check_dst.py
 uv run tools/acceptance.py ./magnolia
+uv run tools/check_budget.py ./magnolia
 ```
 
 The Python scripts use `uv` and pinned development dependencies only. They check decoded PNG samples, binary I/O, raw format records, and independent reader traces. The acceptance check runs the standalone program with an empty `PATH`. It compares both decoded event streams and rendered previews with the in-memory plan, checks that an automatic width replays exactly, and verifies error handling. A shaded ring test measures short stitches, trims, and jump distance while checking the hole, shading, and separate bar. [The artwork generator](tools/artwork.py) recreates the [original illustrations](tests/artwork). The adjacent `marks.json` records the areas the verifier checks.
+
+The thread-budget check compares the mug with an area-based color choice and a single-color rendering of the original stitch paths. It checks both machine files, including travel, short stitches, holes, and thread changes. Add `--regenerate` to rebuild the mug examples and preview.
 
 The [digitizer specification](docs/digitizer.md) defines the digital checks. They do not predict a physical stitch-out or guarantee compatibility with a particular machine, fabric, or hoop.

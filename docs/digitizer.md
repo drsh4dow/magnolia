@@ -5,6 +5,8 @@ Magnolia converts a PNG into a stitch file without manual tracing or a mode flag
 ```sh
 magnolia digitize flower.png -o flower.pes
 magnolia digitize flower.png --width 80mm -o flower.dst
+magnolia digitize flower.png --colors 1 -o mono.pes
+magnolia digitize flower.png --palette "#14213D,#FCA311,#FFFFFF" --colors 2 -o pair.dst
 ```
 
 Width includes the entire canvas. An explicit width bypasses automatic sizing. Otherwise, start with an 80 mm long side. Count horizontal and vertical runs of a single region or enclosed gap that would be at most 1 mm thick at that size. Each canvas length of these runs adds 40 mm to the proposed long side, up to 140 mm. For both sizes, aim for at least 0.3 mm on the short side without exceeding 200 mm.
@@ -25,6 +27,20 @@ To check the command with a transparent ring and bar:
 magick -size 200x100 xc:none -fill black -draw 'rectangle 10,20 69,29 rectangle 10,70 69,79 rectangle 10,30 19,69 rectangle 60,30 69,69 rectangle 73,20 82,79' ring.png
 blood run -- digitize ring.png --width 60mm -o ring.pes
 ```
+
+## Thread budgets
+
+`ThreadBudget.Automatic` preserves the original planning policy. `Limit(n)` caps the automatic palette. `Palette { colors, limit }` constrains the plan to the supplied 24-bit RGB values. Both the CLI and Blood reject limits outside 1 to 200 and empty palettes or lists longer than 200 entries. On the CLI, counts use ASCII decimal digits. Each palette entry consists of a literal `#` and six hexadecimal digits, with a comma between entries. Reject spaces, empty entries, and repeated flags. Allow any option order after the input path, including `-o`.
+
+Deduplicate RGB values in first-occurrence order after checking the input length. Use at most the smaller of the requested count and the number of distinct entries. When the count is absent, allow the entire palette. Do not require unused spools. A budget of one uses black unless the caller supplied a palette. In that case use its darkest entry by weighted brightness, with the first entry winning a tie.
+
+At each candidate width, fit the surviving physical bands before grouping or routing. Without a supplied palette, start with the automatic palette and keep its plan if it already fits a cap above one. For a restricted selection, compare thread colors and lighter appearances obtained by exposing white fabric. Weight color error by the square root of the area so that small contrasting accents can compete with broad fills. Search at most 200 source colors by area and 200 candidate threads. Refine the chosen subset in bounded passes. Match every layer to the resulting set, even when it did not participate in the search.
+
+For monochrome, use the darkest substantial fill as the solid reference. Open the rows toward the lighter end of a gradient. Broad fills can use pitches from 0.3 to 1.2 mm. Keep silhouettes and isolated fine lines sewable. Where the surround defines a pale detail, leave fabric exposed. Separate touching shapes of similar density with a narrow strip of bare fabric where their thickness permits. These choices assume dark thread on light cloth. The preview uses 0.2 mm strokes and does not simulate thread sheen, pull, or fabric stretch.
+
+Group all layers using a thread into one block. A plan with *k* used threads has *k* − 1 changes. Trims and jumps can still occur inside a block. The budget never rewrites manual commands, a completed plan, or either writer's output.
+
+`tools/check_budget.py` decodes a public mug, ramp, and silhouette in both formats. It checks the exact thread inventory, blank spaces, ordering of rendered densities, travel, short stitches, and automatic width replay. It compares the heart against an area-based color choice and compares monochrome coverage against the unmodified multicolor paths. Run `uv run tools/check_budget.py ./magnolia --regenerate` to reproduce the files in `examples/thread-budget`.
 
 ## User Stories
 
