@@ -27,7 +27,7 @@ from acceptance import (
 from PIL import Image, ImageDraw
 
 EXAMPLE = ROOT / "examples/thread-budget"
-PALETTE = "#75A6AD,#183e54,#Ff522B"
+PALETTE = "#54869A,#183e54,#Ff522B"
 
 
 def mug():
@@ -230,8 +230,10 @@ def check(binary, folder, regenerate):
         "available",
         {0x183E54, 0x54869A, 0xFF522B},
         "--palette",
-        "#183E54,#54869A,#ff522B,#111122",
+        PALETTE,
     )
+    # The paler blue is a worse fit than wider rows of the dark thread.
+    export(binary, src, "unused", pair, "--palette", "#75A6AD,#183e54,#Ff522B")
     export(
         binary,
         src,

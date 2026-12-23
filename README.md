@@ -27,14 +27,14 @@ Use `--colors` to cap the number of spools. Use `--palette` to list the threads 
 
 ```sh
 ./magnolia digitize examples/thread-budget/mug.png --width 80mm --colors 1 -o mono.pes
-./magnolia digitize examples/thread-budget/mug.png --palette "#75A6AD,#183E54,#FF522B" --colors 2 --width 80mm -o limited.dst
+./magnolia digitize examples/thread-budget/mug.png --palette "#54869A,#183E54,#FF522B" --colors 2 --width 80mm -o limited.dst
 ```
 
 ![Original mug, decoded black-thread plan, and decoded two-thread plan with a red heart](examples/thread-budget/preview.png)
 
 Left to right: [original PNG](examples/thread-budget/mug.png), [one thread](examples/thread-budget/mono.pes), and [two threads](examples/thread-budget/limited.pes). Both previews show stitches decoded from PES on white. Download the [DST files and thread lists](examples/thread-budget).
 
-The two blues cover most of this mug. Choosing the two largest colors would lose the red heart. Magnolia uses one blue at different densities and keeps the red. With one thread, it leaves the highlight bare and opens the rows across the heart. The monochrome mug needs seven trims to reach separate paths, but no thread changes.
+The mug uses all three palette entries without a cap. Choosing the two largest colors would lose the red heart. Magnolia uses one blue at different densities and keeps the red. With one thread, it leaves the highlight bare and opens the rows across the heart. The monochrome mug needs seven trims to reach separate paths, but no thread changes.
 
 - `--colors` accepts a whole number from 1 to 200. It sets a ceiling. Magnolia can use fewer threads.
 - `--palette` accepts 1 to 200 comma-separated `#RRGGBB` values without spaces. Hex digits can use either case. Repeats count toward the input limit but identify one spool. The planner keeps the first occurrence of each color. A cap above the number of distinct entries permits every entry.
@@ -103,7 +103,7 @@ For a thread budget, pass the same `ThreadBudget` to both sizing and planning:
 ```blood
 fn limited(design: magnolia.Design) -> magnolia.Plan fails { magnolia.Error } {
 	let budget = magnolia.ThreadBudget.Palette {
-		colors: [0x75A6AD, 0x183E54, 0xFF522B], limit: .Some(2),
+		colors: [0x54869A, 0x183E54, 0xFF522B], limit: .Some(2),
 	}
 	let width = magnolia.automatic_width_mm_with_budget(design, budget)?
 	magnolia.plan_with_budget(design, width, budget)?
