@@ -115,15 +115,30 @@ priv fn auto_cloth(d: Design, xs: AutoAxis, ys: AutoAxis, mut patches: Vec<AutoP
             let right = xs.source[x]
             let id = d.labels[below + right]
             if id == 0 || d.labels[below + left] != id || d.labels[above + right] != id || d.labels[above + left] != id { continue }
+            owners[y * stride + x] = id * AUTO_SHADES
+        }
+    }
+    // A needle position alone cannot carry a stitch. Keep points with a
+    // neighbor in the same region, including across an internal tone edge.
+    for y in 1..ys.source.len() {
+        for x in 1..xs.source.len() {
+            let i = y * stride + x
+            let id = owners[i] / AUTO_SHADES
+            if id == 0 { continue }
+            if owners[i - 1] / AUTO_SHADES != id && owners[i + 1] / AUTO_SHADES != id &&
+                owners[i - stride] / AUTO_SHADES != id && owners[i + stride] / AUTO_SHADES != id {
+                owners[i] = 0
+                continue
+            }
             let k = id.to_u64() - 1
-            let color = d.samples[below + right]
+            let color = d.samples[ys.source[y] * d.width + xs.source[x]]
             let spread = patches[k].high - patches[k].low
             let shade = if patches[k].tonal() {
                 (auto_light(color) - patches[k].low) * AUTO_SHADES / (spread + 1)
             } else { 0u32 }
             let p = Point { x: x.to_i64(), y: y.to_i64() }
             let owner = id * AUTO_SHADES + shade
-            owners[y * stride + x] = owner
+            owners[i] = owner
             while patches[k].bands.len() <= shade.to_u64() {
                 patches[k].bands.push(AutoBand { owner: 0, first: p, min: p, max: p })
             }
@@ -264,10 +279,6 @@ priv fn auto_outline(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, thread: u32) 
             next = (next + 1) % 4
             turns = turns + 1
         }
-        if turns == 4 {
-            n.sew(p)?
-            return
-        }
         if i == 0 {
             first_heading = next
         } else if p == b.first && next == first_heading {
@@ -363,17 +374,42 @@ priv fn auto_track(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, spans: [AutoSpa
             n.sew(z)?
             continue
         }
-        if i == 0 || !auto_join(mut n, c, b.owner, a)? { n.start(a, thread)? }
-        if zigzag || a == z { n.sew(z)? } else { n.run(z)? }
+        if i == 0 || !auto_join(mut n, c, b.owner, a)? {
+            // A one-point row can only start a run along the other axis.
+            if a == z { z = auto_tip(c, b, a, !vertical, true) }
+            if a == z { z = auto_tip(c, b, a, !vertical, false) }
+            n.start(a, thread)?
+        }
+        if zigzag { n.sew(z)? } else { n.run(z)? }
     }
 }
 
 priv struct AutoLayer { band: AutoBand, index: u64, tonal: bool, thread: u32 }
 
+// Move a flat detail up to its thread only across disjoint work. Each
+// band can extend one step for compensation and one for the thread radius.
+priv fn auto_reuse(mut layers: [AutoLayer]) {
+    for i in 1..layers.len() {
+        if layers[i].tonal { continue }
+        let j = i
+        while j > 0 && !layers[j - 1].tonal {
+            if layers[j - 1].thread == layers[i].thread {
+                std.slice.rotate(mut layers, j, i, i + 1)
+                break
+            }
+            let a = layers[j - 1].band
+            let b = layers[i].band
+            if a.max.x + 4 >= b.min.x && b.max.x + 4 >= a.min.x &&
+                a.max.y + 4 >= b.min.y && b.max.y + 4 >= a.min.y { break }
+            j -= 1
+        }
+    }
+}
+
 // When the artwork needs more blocks than PES can hold, reuse a thread
 // before moving on to another color. Keep the larger regions' colors first.
 priv fn auto_group(mut layers: Vec<AutoLayer>, mut warnings: Vec<str>) {
-    if layers.len() <= MAX_THREADS { return }
+    if layers.len() <= MAX_THREADS { auto_reuse(mut layers); return }
     let palette: Vec<u32> = []
     let chosen = Map.new<u32, u32>()
     let reduced = 0u64
@@ -579,6 +615,56 @@ test "automatic planning diagnoses a collapsed gap only at the affected width" {
     let wide = plan(d, 50.0)?
     assert wide.warnings.len() == 1
     for w in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN, 201.0] { assert (try plan(d, w)).is_err() }
+}
+
+priv fn auto_sewn_colors(result: Plan) -> Set<u32> {
+    let p = Point { x: 0, y: 0 }
+    let colors = Set.new<u32>()
+    let thread = result.initial
+    for e in result.events {
+        if e is .Jump(q) { p = q }
+        if e is .Change(rgb) { thread = rgb }
+        if e is .Sew(q) {
+            if p != q { colors.insert(thread) }
+            p = q
+        }
+    }
+    colors
+}
+
+test "a speck needs room for a stitch before it gets a thread change" {
+    let d = trace(Raster { width: 4, height: 1, pixels: [
+        0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255,
+    ] })?
+    let small = plan(d, 0.8)?
+    assert small.initial == 0
+    for e in small.events { assert !(e is .Change(_)) }
+    assert small.warnings.len() == 1 && small.warnings[0].contains("column 3, row 0")
+
+    let larger = plan(d, 1.2)?
+    assert auto_sewn_colors(larger).contains(0xff0000) && larger.warnings.is_empty()
+}
+
+test "separated spots can reuse a thread without a return stop" {
+    let d = trace(Raster { width: 8, height: 1, pixels: [
+        0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0,
+        255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255,
+    ] })?
+    let result = plan(d, 8.0)?
+    let changes = 0u64
+    let last_spot = false
+    for e in result.events {
+        if e is .Change(_) { changes += 1 }
+        if e is .Sew(p) && p.x >= 70 { last_spot = true }
+    }
+    assert changes == 1 && last_spot && auto_sewn_colors(result).contains(0xff0000)
+}
+
+test "a narrow tonal strip sews along its remaining axis" {
+    let d = auto_sample(5, 2)
+    for x in 3..5 { d.samples[5 + x] = 0x101010 }
+    let colors = auto_sewn_colors(plan(d, 0.5)?)
+    assert colors.contains(0) && colors.contains(0x101010)
 }
 
 test "a thin right angle keeps both arms of its running stitch" {
