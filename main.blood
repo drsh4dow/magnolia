@@ -6,6 +6,7 @@ enum CliFormat { Pes, Dst }
 struct CliJob {
     input: str
     width_mm: Option<f64>
+    budget: ThreadBudget
     output: str
     format: CliFormat
 }
@@ -21,20 +22,77 @@ fn cli_width(width: str) -> f64 fails { Error } {
     mm
 }
 
-fn cli_job(args: [str]) -> CliJob fails { Error } {
-    if (args.len != 4 && args.len != 6) || args[0] != "digitize" || args[1].is_empty() ||
-       (args.len == 6 && args[2] != "--width") || args[args.len - 2] != "-o" {
-        fail Error { message: "usage: magnolia digitize input.png [--width 60mm] -o output.pes (or output.dst)" }
+priv fn cli_limit(value: str) -> u64 fails { Error } {
+    for i in 0..value.len() {
+        let digit = value.byte(i)
+        if digit < '0' || digit > '9' {
+            fail Error { message: "expected decimal digits for --colors" }
+        }
     }
-    let width_mm: Option<f64> = if args.len == 6 { .Some(cli_width(args[3])?) } else { .None }
-    let output = args[args.len - 1]
+    std.num.parse_u64(value) ?? fail Error { message: "invalid --colors count" }
+}
+
+priv fn cli_palette(value: str) -> Vec<u32> fails { Error } {
+    let syntax = "expected --palette #RRGGBB entries separated by commas"
+    if value.len() >= 8 * MAX_THREADS {
+        fail Error { message: "expected at most $MAX_THREADS entries in --palette" }
+    }
+    if value.len() % 8 != 7 { fail Error { message: syntax } }
+    let colors: Vec<u32> = []
+    for i in 0..(value.len() + 1) / 8 {
+        let start = i * 8
+        if (i > 0 && value.byte(start - 1) != ',') || value.byte(start) != '#' {
+            fail Error { message: syntax }
+        }
+        let rgb = 0u32
+        for j in 1..7 {
+            let b = value.byte(start + j)
+            let digit = if b >= '0' && b <= '9' { b - '0' }
+                else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+                else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+                else { fail Error { message: syntax } }
+            rgb = rgb * 16 + digit.to_u32()
+        }
+        colors.push(rgb)
+    }
+    colors
+}
+
+fn cli_job(args: [str]) -> CliJob fails { Error } {
+    let usage = "usage: magnolia digitize input.png [--width 60mm] [--colors N] [--palette '#14213D,#FCA311'] -o output.pes (or output.dst)"
+    if args.len < 4 || args.len % 2 != 0 || args[0] != "digitize" || args[1].is_empty() {
+        fail Error { message: usage }
+    }
+    let width_mm: Option<f64> = .None
+    let limit: Option<u64> = .None
+    let palette: Option<Vec<u32>> = .None
+    let destination: Option<str> = .None
+    for i in 1..args.len / 2 {
+        let flag = args[i * 2]
+        let value = args[i * 2 + 1]
+        match flag {
+            "--width" if width_mm is .None => width_mm = .Some(cli_width(value)?),
+            "--colors" if limit is .None => limit = .Some(cli_limit(value)?),
+            "--palette" if palette is .None => palette = .Some(cli_palette(value)?),
+            "-o" if destination is .None => destination = .Some(value.clone()),
+            _ => fail Error { message: "unknown or repeated option '$flag'; $usage" },
+        }
+    }
+    let output = destination ?? fail Error { message: usage }
+    let budget: ThreadBudget = match palette {
+        .Some(colors) => .Palette { colors, limit },
+        .None => match limit {
+            .Some(n) => .Limit(n),
+            .None => .Automatic,
+        },
+    }
     let ext = std.text.ascii_lower_str(std.path.extension(output) ?? "")
     let format: CliFormat = match ext {
         "pes" => .Pes,
         "dst" => .Dst,
         _ => fail Error { message: "unsupported output extension for '$output': use .pes or .dst" },
     }
-    CliJob { input: args[1].clone(), width_mm, output: output.clone(), format }
+    CliJob { input: args[1].clone(), width_mm, budget, output, format }
 }
 
 // Atomic replacement checks the parent directory's permissions, not the file's.
@@ -65,11 +123,11 @@ fn cli_digitize(job: CliJob) needs { std.sys.Fs, std.sys.Stdio } fails { Error, 
     let raster = decode_png(data, DecodeLimits {})?
     let design = trace(raster)?
     let stitches = match job.width_mm {
-        .Some(mm) => plan(design, mm)?,
+        .Some(mm) => plan_with_budget(design, mm, job.budget)?,
         .None => {
-            let (mm, chosen) = automatic_size(design)?
+            let (mm, chosen) = automatic_size(design, job.budget)?
             std.sys.Stdio.eprintln("automatic width: --width ${mm}mm")
-            chosen ?? plan(design, mm)?
+            chosen ?? plan_with_budget(design, mm, job.budget)?
         },
     }
     for warning in stitches.warnings { std.sys.Stdio.eprintln("warning: $warning") }
@@ -136,4 +194,68 @@ test "digitize rejects missing arguments and unsupported extensions" {
     assert (try cli_job(empty)).is_err()
     let args: Vec<str> = ["digitize", "in.png", "--width", "60mm", "-o", "out.pes.txt"]
     assert (try cli_job(args)).is_err()
+}
+
+test "digitize accepts mixed-case RGB and a decimal cap in either order" {
+    let first: Vec<str> = ["digitize", "in.png", "--colors", "002", "-o", "out.dst",
+                           "--palette", "#00aB1F,#fEDCba", "--width", "80mm"]
+    let last: Vec<str> = ["digitize", "in.png", "-o", "out.dst", "--width", "80mm",
+                          "--palette", "#00aB1F,#fEDCba", "--colors", "002"]
+    for args in [first, last] {
+        let job = cli_job(args)?
+        assert job.format == .Dst && job.width_mm is .Some(mm) && mm == 80.0
+        assert job.budget is .Palette { colors, limit } && limit is .Some(n) && n == 2 &&
+            colors.len() == 2 && colors[0] == 0x00ab1f && colors[1] == 0xfedcba
+    }
+}
+
+test "digitize distinguishes automatic, limit only and palette only budgets" {
+    let auto: Vec<str> = ["digitize", "in.png", "-o", "out.pes"]
+    let limit: Vec<str> = ["digitize", "in.png", "--colors", "1", "-o", "out.pes"]
+    let palette: Vec<str> = ["digitize", "in.png", "-o", "out.pes", "--palette", "#000000"]
+    assert cli_job(auto)?.budget is .Automatic
+    assert cli_job(limit)?.budget is .Limit(n) && n == 1
+    assert cli_job(palette)?.budget is .Palette { colors, limit: cap } && cap is .None &&
+        colors.len() == 1 && colors[0] == 0
+}
+
+test "digitize rejects nondecimal counts and integer overflow" {
+    let invalid: Vec<str> = ["", "+1", "-1", " 1", "1 ", "1_0", "1.0", "1e2", "0x10", "２", "18446744073709551616"]
+    for value in invalid {
+        let args: Vec<str> = ["digitize", "in.png", "--colors", value.clone(), "-o", "out.pes"]
+        assert (try cli_job(args)).is_err()
+    }
+}
+
+test "digitize requires comma-separated six-digit RGB entries" {
+    let invalid: Vec<str> = ["", "#fff", "112233", "#12345678", "#12345G", "#12é34", "#123456,",
+                             ",#123456", "#123456,,#abcdef", "#abcdef;#111111", "#000000, #ffffff"]
+    for value in invalid {
+        let args: Vec<str> = ["digitize", "in.png", "--palette", value.clone(), "-o", "out.dst"]
+        assert (try cli_job(args)).is_err()
+    }
+}
+
+test "digitize counts duplicate entries toward the palette input limit" {
+    let entries = Vec.filled<str>(200, "#abcdef")
+    let args: Vec<str> = ["digitize", "in.png", "--palette", std.text.join(entries, ","), "-o", "out.dst"]
+    assert (try cli_job(args)).is_ok()
+    entries.push("#ABCDEF")
+    args[3] = std.text.join(entries, ",")
+    assert (try cli_job(args)).is_err()
+}
+
+test "digitize rejects unknown, missing and repeated options" {
+    let args: Vec<str> = ["digitize", "in.png", "-o", "out.pes", "--colors", "1",
+                          "--width", "60mm", "--palette", "#123456"]
+    for i in 1..5 {
+        let repeated = args.clone()
+        repeated.push(args[i * 2].clone())
+        repeated.push(args[i * 2 + 1].clone())
+        assert (try cli_job(repeated)).is_err()
+    }
+    let missing: Vec<str> = ["digitize", "in.png", "--colors", "1"]
+    assert (try cli_job(missing)).is_err()
+    let unknown: Vec<str> = ["digitize", "in.png", "-o", "out.pes", "--color", "1"]
+    assert (try cli_job(unknown)).is_err()
 }
