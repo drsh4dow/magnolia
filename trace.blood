@@ -128,6 +128,17 @@ pub fn trace(raster: Raster) -> Design fails { Error } {
     if raster.pixels.len() != 4 * count {
         fail Error { message: "expected ${4 * count} RGBA bytes for ${width}x${height} raster" }
     }
+    if count <= TRACE_PIXELS { return trace_canvas(raster)? }
+    let reduced = reduce_raster(raster, TRACE_PIXELS)
+    let design = trace_canvas(reduced)?
+    design.warnings.push("resampled ${width}x${height} to ${reduced.width}x${reduced.height} for tracing; detail locations use the reduced canvas")
+    design
+}
+
+priv fn trace_canvas(raster: Raster) -> Design fails { Error } {
+    let width = raster.width
+    let height = raster.height
+    let count = width * height
     let border = trace_border(raster)
     let matte = border ?? 16777215u32
     let opaque = true

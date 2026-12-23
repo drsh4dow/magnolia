@@ -8,8 +8,9 @@ pub struct Raster { width: u64, height: u64, pixels: Vec<u8> }
 @derive(Copy)
 pub struct DecodeLimits {
     axis: u64 = 4096
-    pixels: u64 = 4000000
-    scanlines: u64 = 33554432
+    pixels: u64 = 16777216
+    // 128 MiB of RGBA16 plus space for Adam7 filter bytes.
+    scanlines: u64 = 135266304
 }
 
 @derive(Copy, Eq)

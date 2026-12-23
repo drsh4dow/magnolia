@@ -131,7 +131,9 @@ def run_checks(tmp):
     invalid("short inflation", image(80, 100, exact[:-1]), b"Truncated", "small")
     invalid("input cap", bytes(64 * 2**20 + 1), b"64 MiB")
     invalid("overlarge", header(0xffffffff, 0xffffffff), b"dimensions")
-    invalid("production area", header(2001, 2000), b"dimensions")
+    # The full 4096² canvas now fits. A header alone must reach the payload check.
+    invalid("production area", header(4096, 4096, 16, interlace=1), b"missing IEND")
+    invalid("over production area", header(4097, 4096), b"dimensions")
     invalid("production axis", header(4097, 1), b"dimensions")
     invalid("compressed bomb", image(1, 1, bytes(2**24)), b"expansion")
     invalid("truncation", filtered[:-1], b"Truncated")

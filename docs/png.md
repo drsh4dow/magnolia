@@ -14,11 +14,13 @@ Palette lookup and transparency comparisons use the original samples. Unlisted p
 | --- | ---: |
 | Encoded input passed to the decoder | 64 MiB |
 | Width or height | 4,096 pixels |
-| Canvas area | 4,000,000 pixels |
-| Decompressed scanlines | 33,554,432 bytes |
+| Canvas area | 16,777,216 pixels |
+| Decompressed scanlines | 135,266,304 bytes |
 | DEFLATE blocks | 1,000,000 |
 
 The encoded limit applies to the supplied slice. A caller that reads a file must separately bound that read. The decoder checks dimensions before it collects IDAT data. It sums the packed rows and filter bytes of all nonempty passes before inflation. That exact size caps zlib output. Both shorter and longer outputs fail. The decoder allocates the four-byte-per-pixel raster only after inflation succeeds.
+
+The decoder always returns the original dimensions and samples. For canvases over 4,000,000 pixels, `trace` fits the artwork into that tracing budget before finding regions. It scales both axes together and rounds each dimension down. Each new pixel averages the area of the source pixels it covers. Alpha weights the color contribution, so hidden colors cannot bleed into the foreground. The warning gives both dimensions. Region selection and detail locations refer to the reduced canvas.
 
 The decoder checks chunk lengths, CRCs including ancillary chunks, the order of critical chunks and transparency data, palette indices, and the zlib checksum. It rejects unknown critical chunks. It does not interpret or validate the contents of unrelated ancillary chunks.
 

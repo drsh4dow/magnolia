@@ -441,6 +441,13 @@ def samples(run, folder):
         bands.append((area & 255).mean())
     assert bands[0] < bands[1] < bands[2], bands
 
+    large = Image.new("RGBA", (2304, 2304), (255, 0, 0, 0))
+    large.paste("#123456", (576, 576, 1728, 1728))
+    _, preview, diagnostics = image("large", large, 40)
+    assert all("2304x2304" in msg and "2000x2000" in msg for msg in diagnostics)
+    assert dominant(preview[300:500, 300:500]) == 0x123456
+    assert np.all(preview[:, :190] == BARE) and np.all(preview[610:] == BARE)
+
     ambiguous = Image.new("RGB", (30, 20), "#345678")
     _, _, diagnostics = image("solid", ambiguous, 30)
     for warning in diagnostics:

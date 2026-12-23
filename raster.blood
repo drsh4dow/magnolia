@@ -1,0 +1,82 @@
+namespace magnolia
+
+priv const TRACE_PIXELS: u64 = 4000000
+
+// Floor each axis at the same scale sqrt(budget / area), without floating-point rounding.
+priv fn reduced_axis(length: u64, other: u64, budget: u64) -> u64 {
+    let n = length
+    while n > 1 && n * n * other > length * budget { n -= 1 }
+    n
+}
+
+priv fn reduce_raster(image: Raster, budget: u64) -> Raster {
+    let width = reduced_axis(image.width, image.height, budget)
+    let height = reduced_axis(image.height, image.width, budget)
+    let area = image.width * image.height
+    let pixels: Vec<u8> = []
+    pixels.resize_u8(width * height * 4, 0)
+    // In common integer coordinates a source pixel spans width x height and
+    // each output pixel spans image.width x image.height. Weight by overlap.
+    for y in 0..height {
+        let top = y * image.height
+        let bottom = top + image.height
+        for x in 0..width {
+            let left = x * image.width
+            let right = left + image.width
+            let alpha = 0u64
+            let red = 0u64
+            let green = 0u64
+            let blue = 0u64
+            for sy in top / height..(bottom + height - 1) / height {
+                let dy = std.num.min(bottom, (sy + 1) * height) - std.num.max(top, sy * height)
+                for sx in left / width..(right + width - 1) / width {
+                    let dx = std.num.min(right, (sx + 1) * width) - std.num.max(left, sx * width)
+                    let i = (sy * image.width + sx) * 4
+                    let weight = dx * dy * image.pixels[i + 3].to_u64()
+                    alpha += weight
+                    red += weight * image.pixels[i].to_u64()
+                    green += weight * image.pixels[i + 1].to_u64()
+                    blue += weight * image.pixels[i + 2].to_u64()
+                }
+            }
+            if alpha == 0 { continue }
+            let at = (y * width + x) * 4
+            pixels[at] = ((red + alpha / 2) / alpha).to_u8()
+            pixels[at + 1] = ((green + alpha / 2) / alpha).to_u8()
+            pixels[at + 2] = ((blue + alpha / 2) / alpha).to_u8()
+            pixels[at + 3] = ((alpha + area / 2) / area).to_u8()
+        }
+    }
+    Raster { width, height, pixels }
+}
+
+test "trace raster fits a wide canvas to the pixel budget and keeps the last corner" {
+    let pixels: Vec<u8> = []
+    pixels.resize_u8(4096 * 1024 * 4, 0)
+    pixels[4096 * 1024 * 4 - 1] = 255
+    let result = reduce_raster(Raster { width: 4096, height: 1024, pixels }, TRACE_PIXELS)
+    assert result.width == 4000 && result.height == 1000
+    assert result.pixels.len() == 16000000
+    assert result.pixels[15999999] == 243
+}
+
+test "area reduction ignores hidden RGB and weights partial coverage" {
+    let image = Raster { width: 4, height: 2, pixels: [
+        240, 0, 30, 200, 0, 120, 90, 100, 40, 50, 60, 0, 40, 50, 60, 0,
+        0, 255, 0, 0, 255, 255, 255, 0, 40, 50, 60, 0, 40, 50, 60, 0
+    ] }
+    let result = reduce_raster(image, 2)
+    let expected: Vec<u8> = [160, 40, 50, 75, 0, 0, 0, 0]
+    assert result.width == 2 && result.height == 1 && result.pixels == expected
+}
+
+test "fractional reduction shares coverage across adjacent pixels" {
+    let image = Raster { width: 3, height: 3, pixels: [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 90, 60, 30, 255, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ] }
+    let result = reduce_raster(image, 4)
+    let expected: Vec<u8> = [90, 60, 30, 28, 90, 60, 30, 28, 90, 60, 30, 28, 90, 60, 30, 28]
+    assert result.width == 2 && result.height == 2 && result.pixels == expected
+}
