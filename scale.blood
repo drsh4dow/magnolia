@@ -94,7 +94,8 @@ priv fn keeps_footprint(smaller: Plan, larger: Plan) -> bool {
 }
 
 // Return the chosen plan when sizing has already computed it.
-fn automatic_size(design: Design) -> (f64, Option<Plan>) fails { Error } {
+fn automatic_size(design: Design, budget: ThreadBudget) -> (f64, Option<Plan>) fails { Error } {
+    let rule = budget_rule(budget)?
     let limits = DecodeLimits {}
     if design.width == 0 || design.height == 0 || design.width > limits.axis || design.height > limits.axis ||
        design.width * design.height > limits.pixels || design.labels.len() != design.width * design.height {
@@ -110,10 +111,10 @@ fn automatic_size(design: Design) -> (f64, Option<Plan>) fails { Error } {
     let proposed = (std.num.max(side * 1000, floor) * design.width / longest).to_f64() / 1000.0
     if proposed == base { return (base, .None) }
 
-    let .Ok(larger) = try plan(design, proposed) else { return (base, .None) }
+    let .Ok(larger) = try plan_with_rule(design, proposed, rule) else { return (base, .None) }
     let load = scale_load(larger)
     if load.excessive(ScaleLoad {}) {
-        if (try plan(design, base)) is .Ok(smaller) &&
+        if (try plan_with_rule(design, base, rule)) is .Ok(smaller) &&
            load.excessive(scale_load(smaller)) && keeps_footprint(smaller, larger) {
             return (base, .Some(move smaller))
         }
@@ -123,7 +124,12 @@ fn automatic_size(design: Design) -> (f64, Option<Plan>) fails { Error } {
 
 /// Suggested canvas width for a traced design, including its margins.
 pub fn automatic_width_mm(design: Design) -> f64 fails { Error } {
-    let (mm, _) = automatic_size(design)?
+    automatic_width_mm_with_budget(design, .Automatic)?
+}
+
+/// Compare the machine work at candidate widths under the same thread budget.
+pub fn automatic_width_mm_with_budget(design: Design, budget: ThreadBudget) -> f64 fails { Error } {
+    let (mm, _) = automatic_size(design, budget)?
     mm
 }
 
@@ -210,6 +216,23 @@ test "automatic sizing avoids a surge in thread changes on similar accents" {
         if event is .Change(_) { changes += 1 }
     }
     assert changes > 0 && changes < 50
+}
+
+test "automatic width compares budgeted plans and validates even without enlargement" {
+    let dots = scale_tiles(200, 20, 2)?
+    for i in 0..dots.regions.len() {
+        dots.regions[i].color = ((i / 10 * 256 + i % 10) * 24).to_u32()
+    }
+    let full = automatic_width_mm(dots)?
+    let mono = automatic_width_mm_with_budget(dots, .Limit(1))?
+    assert mono > full
+    let budget = ThreadBudget.Palette { colors: [0x173b5d], limit: .None }
+    assert automatic_width_mm_with_budget(dots, budget)? == mono
+    let result = plan_with_budget(dots, mono, budget)?
+    assert dst(result)?.threads == "#173B5D\n"
+    assert automatic_width_mm(dots)? == full
+    let broad = scale_sample(40, 40, 10)?
+    assert (try automatic_width_mm_with_budget(broad, .Limit(0))).is_err()
 }
 
 test "automatic sizing retries a smaller plan when enlargement exceeds the event limit" {

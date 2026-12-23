@@ -259,7 +259,11 @@ fn auto_point(vertical: bool, row: i64, x: i64) -> Point {
     if vertical { Point { x: row, y: x } } else { Point { x, y: row } }
 }
 
-struct AutoLayer { band: AutoBand, index: u64, tonal: bool, thread: u32 }
+// Automatic chooses run, satin or fill. The others come from a thread budget.
+@derive(Copy)
+enum AutoFinish { Automatic, Rows(i64), Outline }
+
+struct AutoLayer { band: AutoBand, index: u64, tonal: bool, thread: u32, finish: AutoFinish = .Automatic }
 
 priv fn auto_band(
     mut n: AutoNeedle,
@@ -269,11 +273,14 @@ priv fn auto_band(
     r: Region,
     rails: [Vec<Point>],
 ) fails { Error } {
-    let AutoLayer { band: b, thread, tonal, .. } = layer
+    let AutoLayer { band: b, thread, tonal, finish, .. } = layer
     let width = b.max.x - b.min.x + 2
     let height = b.max.y - b.min.y + 2
     let vertical = match r.direction {
-        .Auto => width > height,
+        .Auto => if tonal && finish is .Rows(_) {
+            // Keep a common axis across a ramp even when bands coalesce.
+            r.max.y.to_i64() - r.min.y.to_i64() > r.max.x.to_i64() - r.min.x.to_i64()
+        } else { width > height },
         .Horizontal => false,
         .Vertical => true,
     }
@@ -281,13 +288,13 @@ priv fn auto_band(
     // Open the row pitch from 0.2 to 0.4 mm as the thread lightens (0.2 mm reserved
     // for the deepest shadow band `shade == 0` so mid-dark bands do not over-pack).
     let shade = b.owner % AUTO_SHADES
-    let pitch = if tonal {
+    let pitch = if finish is .Rows(spacing) { spacing } else if tonal {
         if shade == 0 { 2i64 } else if shade <= 3 { 3i64 } else { 4i64 }
     } else { 3i64 }
-    let thin = automatic && path_band_is_thin(c, b)
+    let thin = finish is .Outline || (automatic && path_band_is_thin(c, b))
     let track_cfg = PathTrackConfig {
         vertical,
-        satin: automatic,
+        satin: automatic && pitch <= 3,
         tonal,
         allow_long_route: r.direction == .Auto,
         pitch,
@@ -302,7 +309,7 @@ priv fn auto_band(
                 balance += if length <= 45 { length } else { -length }
             }
         }
-        if balance > 0 {
+        if balance > 0 && track_cfg.satin {
             track_cfg.pitch = 2
             tracks = path_tracks(c, b, track_cfg)?
         }
@@ -348,6 +355,17 @@ priv fn auto_band(
 /// Choose stitches afresh on a physical grid. The design and its direction
 /// edits remain in source coordinates and can be reused at another width.
 pub fn plan(design: Design, width_mm: f64) -> Plan fails { Error } {
+    plan_with_budget(design, width_mm, .Automatic)?
+}
+
+/// Plan with a bounded set of threads. Each used thread gets one block.
+/// Shared threads keep shapes apart with row spacing, edge runs and bare
+/// fabric, assuming light fabric.
+pub fn plan_with_budget(design: Design, width_mm: f64, budget: ThreadBudget) -> Plan fails { Error } {
+    plan_with_rule(design, width_mm, budget_rule(budget)?)?
+}
+
+fn plan_with_rule(design: Design, width_mm: f64, rule: BudgetRule) -> Plan fails { Error } {
     if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > 200.0 {
         fail Error { message: "width must be finite, positive, and at most 200 mm" }
     }
@@ -378,7 +396,6 @@ pub fn plan(design: Design, width_mm: f64) -> Plan fails { Error } {
     patches.sort_by { a, b => design.regions[b.index].area.cmp(design.regions[a.index].area) }
     let layers: Vec<AutoLayer> = []
     let lost = 0u64
-    let work = 0i64
     for patch in move patches {
         let r = design.regions[patch.index]
         if patch.bands.is_empty() {
@@ -392,22 +409,31 @@ pub fn plan(design: Design, width_mm: f64) -> Plan fails { Error } {
         let tonal = patch.tonal()
         for b in move patch.bands {
             if b.samples.count == 0 { continue }
-            work += (b.max.x - b.min.x + 1) * (b.max.y - b.min.y + 1)
-            if work > 64000000 { fail Error { message: "too many overlapping detail bounds; simplify the artwork" } }
             let thread = if tonal { b.samples.mean() } else { r.color }
             layers.push(AutoLayer { band: move b, index: patch.index, tonal, thread })
         }
     }
     if layers.is_empty() { fail Error { message: "no sewable detail at width $width_mm mm; try a larger width or check the foreground" } }
     if lost > 8 { n.plan.warnings.push("${lost - 8} more regions too small to sew") }
-    path_order_layers(mut layers, design, mut n.plan.warnings)
+    budget_layers(rule, mut cloth, mut layers, design, mut n.plan.warnings)
+    // Charge the bounds actually scanned by the router, including merged bands.
+    let work = 0i64
+    for layer in layers {
+        let b = layer.band
+        work += (b.max.x - b.min.x + 1) * (b.max.y - b.min.y + 1)
+        if work > 64000000 { fail Error { message: "too many overlapping detail bounds; simplify the artwork" } }
+    }
+    path_order_layers(mut layers, design)
     let router = path_router_new(cloth)
     for layer in layers {
         let r = design.regions[layer.index]
-        let rails = if layer.tonal || r.direction != .Auto { Vec.new<Vec<Point>>() } else {
+        let rails = if layer.tonal || r.direction != .Auto || !(layer.finish is .Automatic) { Vec.new<Vec<Point>>() } else {
             auto_rails(design, r, xs, ys, cloth, layer.band.owner)
         }
         auto_band(mut n, mut router, cloth, layer, r, rails)?
+    }
+    if n.plan.events.is_empty() {
+        fail Error { message: "no sewable detail at width $width_mm mm; try a larger width" }
     }
     n.emit(.End)?
     validate_movements(n.plan, 10.0)?

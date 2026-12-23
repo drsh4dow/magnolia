@@ -1,0 +1,479 @@
+namespace magnolia
+
+/// Threads an automatic plan may load. Colors are packed 0xRRGGBB.
+pub enum ThreadBudget {
+    /// Keep the default automatic palette and stitch choices.
+    Automatic
+    /// At most this many threads, 1 to 200. One means black.
+    Limit(u64)
+    /// Only these threads, and at most `limit` of them. Repeats count once.
+    Palette { colors: Vec<u32>, limit: Option<u64> }
+}
+
+enum BudgetRule {
+    Free
+    AtMost(u64)
+    From { allowed: Vec<u32>, limit: u64 }
+}
+
+priv fn budget_limit(limit: u64) -> u64 fails { Error } {
+    if limit == 0 || limit > MAX_THREADS {
+        fail Error { message: "invalid thread limit $limit: use 1 to $MAX_THREADS" }
+    }
+    limit
+}
+
+fn budget_rule(budget: ThreadBudget) -> BudgetRule fails { Error } {
+    match budget {
+        .Automatic => .Free,
+        .Limit(limit) => {
+            // Black shows the widest tonal range on light fabric.
+            if budget_limit(limit)? == 1 { .From { allowed: [0], limit: 1 } } else { .AtMost(limit) }
+        },
+        .Palette { colors, limit } => {
+            if colors.is_empty() || colors.len() > MAX_THREADS {
+                fail Error { message: "invalid palette of ${colors.len()} threads: use 1 to $MAX_THREADS" }
+            }
+            let allowed: Vec<u32> = []
+            for rgb in colors {
+                if rgb > 0xffffff { fail Error { message: "invalid palette color $rgb: use 24-bit RGB" } }
+                if !allowed.contains(rgb) { allowed.push(rgb) }
+            }
+            let most = budget_limit(limit ?? MAX_THREADS)?
+            .From { limit: std.num.min(most, allowed.len()), allowed: move allowed }
+        },
+    }
+}
+
+// Thread cover in percent and row pitch in 0.1 mm for each density. The last
+// one is bare fabric. The planner assumes white fabric when it mixes colors.
+const BUDGET_COVER: [i64; 5] = [100, 70, 45, 25, 0]
+const BUDGET_PITCH: [i64; 4] = [3, 5, 8, 12]
+const BUDGET_BARE: u64 = 4
+
+@derive(Copy)
+priv struct BudgetMaterial { thread: u32, density: u64, cost: i64 }
+
+// Compare brightness and the red and blue deviations from it. A neutral
+// highlight should not acquire a tint just to match its brightness.
+priv fn budget_distance(a: u32, b: u32) -> i64 {
+    let y = (auto_light(a).to_i64() - auto_light(b).to_i64()) / 10
+    let red = (a >> 16).to_i64() - (b >> 16).to_i64() - y
+    let blue = (a & 255).to_i64() - (b & 255).to_i64() - y
+    (6 * y * y + 3 * red * red + 3 * blue * blue) / 2
+}
+
+priv fn budget_mix(thread: u32, cover: i64) -> u32 {
+    let mixed = 0i64
+    for shift in [16u32, 8, 0] {
+        let channel = ((thread >> shift) & 255).to_i64()
+        mixed = mixed * 256 + 255 - (255 - channel) * cover / 100
+    }
+    mixed.to_u32()
+}
+
+// Open rows and bare fabric depend on the cloth, so solid cover wins near ties.
+priv fn budget_fit(rgb: u32, thread: u32) -> BudgetMaterial {
+    let penalty: [i64; 5] = [0, 300, 900, 1600, 1200]
+    let best = BudgetMaterial { thread, density: 0, cost: budget_distance(rgb, thread) }
+    for density in 1u64..=BUDGET_BARE {
+        let cost = budget_distance(rgb, budget_mix(thread, BUDGET_COVER[density])) + penalty[density]
+        if cost < best.cost { best = BudgetMaterial { thread, density, cost } }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct BudgetColor { rgb: u32, size: u64 }
+
+// With one thread only darkness can vary. Anchor full cover at the darkest
+// color, so pale artwork keeps a solid silhouette and white stays bare.
+priv fn budget_tone(rgb: u32, darkest: u32) -> u64 {
+    let light = auto_light(rgb)
+    if light <= darkest { return 0 }
+    let cover = ((2550 - light) * 100 / (2550 - darkest)).to_i64()
+    let density = BUDGET_BARE
+    while density > 0 && 2 * cover >= BUDGET_COVER[density] + BUDGET_COVER[density - 1] { density -= 1 }
+    density
+}
+
+priv fn budget_darkest(colors: [BudgetColor]) -> u32 {
+    // Ignore specks under 1 mm² unless the artwork has nothing larger.
+    for least in [100u64, 0] {
+        let darkest = 2551u32
+        for color in colors {
+            if color.size >= least { darkest = std.num.min(darkest, auto_light(color.rgb)) }
+        }
+        if darkest <= 2550 { return darkest }
+    }
+    0
+}
+
+// Choose the subset with the lowest color error. The square root of area keeps
+// small accents from losing to broad fills. Revisit each choice because the
+// first one is a compromise. Both lists hold at most MAX_THREADS colors.
+priv fn budget_pick(allowed: [u32], limit: u64, colors: [BudgetColor]) -> Vec<u32> {
+    if limit == 1 {
+        let darkest = allowed[0]
+        for rgb in allowed {
+            if auto_light(rgb) < auto_light(darkest) { darkest = rgb }
+        }
+        return [darkest]
+    }
+    if allowed.len() <= limit { return allowed.to_vec() }
+    let count = colors.len()
+    let weights: Vec<i64> = []
+    let costs = Vec.with_capacity<i64>(count * allowed.len())
+    for color in colors {
+        let root = 1u64
+        while (root + 1) * (root + 1) <= color.size { root += 1 }
+        weights.push(root.to_i64())
+        for thread in allowed { costs.push(budget_fit(color.rgb, thread).cost) }
+    }
+    let chosen: Vec<u64> = []
+    for pass in 0..4 {
+        for slot in 0..limit {
+            if pass > 0 && slot >= chosen.len() { break }
+            let floor = Vec.filled<i64>(count, 1000000)
+            for i in 0..chosen.len() {
+                if pass > 0 && i == slot { continue }
+                for k in 0..count { floor[k] = std.num.min(floor[k], costs[k * allowed.len() + chosen[i]]) }
+            }
+            let before = 0i64
+            for k in 0..count { before += floor[k] * weights[k] }
+            let best = before
+            let pick = allowed.len()
+            for a in 0..allowed.len() {
+                let total = 0i64
+                for k in 0..count { total += std.num.min(floor[k], costs[k * allowed.len() + a]) * weights[k] }
+                if total < best { best = total; pick = a }
+            }
+            if pick == allowed.len() { if pass == 0 { break } else { continue } }
+            if pass == 0 { chosen.push(pick) } else { chosen[slot] = pick }
+        }
+    }
+    [allowed[i] for i in chosen]
+}
+
+@derive(Copy)
+priv struct BudgetArea {
+    owner: u32
+    index: u64
+    rgb: u32
+    size: u64
+    material: BudgetMaterial
+    thin: bool = false
+}
+
+fn BudgetArea.dense(a: BudgetArea) -> bool { a.material.density <= 1 }
+fn BudgetArea.bare(a: BudgetArea) -> bool { a.material.density == BUDGET_BARE }
+
+// Neighbors that would read as one shape in the same thread.
+priv fn budget_blend(a: BudgetArea, b: BudgetArea) -> bool {
+    let steps = a.material.density.to_i64() - b.material.density.to_i64()
+    a.index != b.index && a.material.thread == b.material.thread && steps.abs() <= 1 &&
+        budget_distance(a.rgb, b.rgb) > 1200
+}
+
+priv fn budget_smaller(a: BudgetArea, b: BudgetArea) -> bool {
+    a.size < b.size || (a.size == b.size && a.owner < b.owner)
+}
+
+priv struct BudgetCloth {
+    owners: Vec<u32>
+    stride: u64
+    // One-based area for each owner. Zero has no area.
+    slots: Vec<u32>
+    areas: Vec<BudgetArea>
+}
+
+@derive(Copy)
+priv enum BudgetSide { Same, Canvas, Fabric, Area(u64) }
+
+// The seam between two regions has no owner, so look past one empty point.
+priv fn BudgetCloth.side(c: BudgetCloth, x: u64, y: u64, dx: i64, dy: i64) -> BudgetSide {
+    let here = c.owners[y * c.stride + x]
+    let height = (c.owners.len() / c.stride).to_i64()
+    for step in 1i64..=2 {
+        let nx = x.to_i64() + step * dx
+        let ny = y.to_i64() + step * dy
+        if nx < 1 || ny < 1 || nx >= c.stride.to_i64() - 1 || ny >= height - 1 { return .Canvas }
+        let owner = c.owners[ny.to_u64() * c.stride + nx.to_u64()]
+        if owner / AUTO_SHADES == here / AUTO_SHADES { return .Same }
+        if owner != 0 { return .Area(c.slots[owner.to_u64()].to_u64() - 1) }
+    }
+    .Fabric
+}
+
+const BUDGET_TURNS: [(i64, i64); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)]
+
+// Fuse shades with the same material. Monochrome ramps keep one pitch per band.
+priv fn budget_cloth(cloth: AutoCloth, layers: [AutoLayer], design: Design, materials: [BudgetMaterial], mono: bool) -> BudgetCloth {
+    let shades = AUTO_SHADES.to_u64()
+    let slots = Vec.filled<u32>((design.regions.len() + 1) * shades, 0)
+    let areas: Vec<BudgetArea> = []
+    for i in 0..layers.len() {
+        let owner = layers[i].band.owner
+        let base = (layers[i].index + 1) * shades
+        let size = layers[i].band.samples.count
+        let slot = 0u32
+        for s in base..base + shades {
+            if mono { break }
+            if slots[s] == 0 { continue }
+            let known = areas[slots[s].to_u64() - 1].material
+            if known.thread == materials[i].thread && known.density == materials[i].density { slot = slots[s] }
+        }
+        if slot > 0 {
+            areas[slot.to_u64() - 1].size += size
+        } else {
+            areas.push(BudgetArea { owner, index: layers[i].index, rgb: layers[i].thread, size, material: materials[i] })
+            slot = areas.len().to_u32()
+        }
+        slots[owner.to_u64()] = slot
+    }
+    let owners = [if v == 0 { 0u32 } else { areas[slots[v.to_u64()].to_u64() - 1].owner } for v in cloth.owners]
+    BudgetCloth { owners, slots, areas, stride: cloth.stride }
+}
+
+// The four neighbors a forward or backward scan has already visited. Owned
+// points never touch the outer row or column, so these stay in bounds.
+priv fn budget_visited(at: u64, stride: u64, back: bool) -> [u64; 4] {
+    if back { [at + 1, at + stride - 1, at + stride, at + stride + 1] }
+    else { [at - 1, at - stride - 1, at - stride, at - stride + 1] }
+}
+
+// Square distance to the nearest other owner. Two passes suffice.
+priv fn budget_depth(c: BudgetCloth) -> Vec<u32> {
+    let last = c.owners.len() - 1
+    let depth = Vec.filled<u32>(c.owners.len(), 0)
+    for back in [false, true] {
+        for i in 0..=last {
+            let at = if back { last - i } else { i }
+            let owner = c.owners[at]
+            if owner == 0 { continue }
+            let near = if back { depth[at] - 1 } else { 4000000u32 }
+            for v in budget_visited(at, c.stride, back) { near = std.num.min(near, if c.owners[v] == owner { depth[v] } else { 0u32 }) }
+            depth[at] = near + 1
+        }
+    }
+    depth
+}
+
+// Points in parts at least 1.5 mm thick. Only these can give up a strip
+// without losing a line.
+priv fn budget_broad(c: BudgetCloth, depth: [u32]) -> Vec<bool> {
+    let last = c.owners.len() - 1
+    let reach = [if d >= 8 { 8u32 } else { 0u32 } for d in depth]
+    for back in [false, true] {
+        for i in 0..=last {
+            let at = if back { last - i } else { i }
+            let owner = c.owners[at]
+            if owner == 0 { continue }
+            for v in budget_visited(at, c.stride, back) {
+                if c.owners[v] == owner && reach[v] > reach[at] + 1 { reach[at] = reach[v] - 1 }
+            }
+        }
+    }
+    [r > 0 for r in reach]
+}
+
+// A line under about 1 mm wide has no room for open rows. Sew it solid,
+// or leave it bare when darker cover on both sides already draws it.
+priv fn budget_lines(mut c: BudgetCloth, depth: [u32], design: Design) {
+    let count = c.areas.len()
+    let deepest = Vec.filled<u32>(count, 0)
+    let edges = Vec.filled<u64>(count, 0)
+    let covered = Vec.filled<u64>(count, 0)
+    for i in 0..c.owners.len() {
+        if c.owners[i] == 0 { continue }
+        let at = c.slots[c.owners[i].to_u64()].to_u64() - 1
+        deepest[at] = std.num.max(deepest[at], depth[i])
+        if depth[i] > 1 || c.areas[at].material.density == 0 { continue }
+        for turn in 0u64..4 {
+            let (dx, dy) = BUDGET_TURNS[turn]
+            let side = c.side(i % c.stride, i / c.stride, dx, dy)
+            if side is .Same | .Canvas { continue }
+            edges[at] += 1
+            if side is .Area(other) {
+                let a = c.areas[at].material
+                let b = c.areas[other].material
+                if b.density < a.density && (b.thread == a.thread || a.density == BUDGET_BARE) { covered[at] += 1 }
+            }
+        }
+    }
+    let split = Set.new<u64>()
+    let seen = Set.new<u64>()
+    for area in c.areas {
+        if !seen.insert(area.index) { split.insert(area.index) }
+    }
+    for i in 0..count {
+        c.areas[i].thin = deepest[i] <= 5 && !split.contains(c.areas[i].index)
+        if !c.areas[i].thin || c.areas[i].material.density == 0 { continue }
+        let enclosed = covered[i] * 2 > edges[i] && design.regions[c.areas[i].index].direction == .Auto
+        c.areas[i].material.density = if enclosed { BUDGET_BARE } else { 0 }
+    }
+}
+
+// Keep an outer running edge around a pale silhouette on open fabric.
+priv fn budget_exposed(c: BudgetCloth, x: u64, y: u64) -> bool {
+    for (dx, dy) in BUDGET_TURNS {
+        if c.side(x, y, dx, dy) is .Fabric | .Canvas { return true }
+    }
+    false
+}
+
+// Clear a strip in the broad area beside a solid neighbor of the same thread.
+priv fn budget_gap(c: BudgetCloth, broad: [bool], x: u64, y: u64, mut next: Vec<u32>) {
+    let at = y * c.stride + x
+    let area = c.areas[c.slots[c.owners[at].to_u64()].to_u64() - 1]
+    let knockout = area.bare() && area.thin
+    if !area.dense() && !knockout { return }
+    let near = for (dx, dy) in BUDGET_TURNS {
+        if c.side(x, y, dx, dy) is .Area(i) && (knockout || (c.areas[i].dense() && budget_blend(area, c.areas[i]))) { break true }
+    } else { false }
+    if !near { return }
+    let reach = if knockout { 3u64 } else { 6u64 }
+    let height = c.owners.len() / c.stride
+    for ny in y - std.num.min(y, reach)..std.num.min(height, y + reach + 1) {
+        for nx in x - std.num.min(x, reach)..std.num.min(c.stride, x + reach + 1) {
+            let v = ny * c.stride + nx
+            if !broad[v] || c.owners[v] / AUTO_SHADES == c.owners[at] / AUTO_SHADES { continue }
+            let other = c.areas[c.slots[c.owners[v].to_u64()].to_u64() - 1]
+            if !other.dense() { continue }
+            if knockout || (budget_blend(area, other) && (!broad[at] || budget_smaller(area, other))) { next[v] = 0 }
+        }
+    }
+}
+
+// Discard newly isolated pieces under 0.25 mm², never original dots.
+priv fn budget_crumbs(c: BudgetCloth, mut next: Vec<u32>) {
+    let seen = Vec.filled<bool>(next.len(), false)
+    let queue: Vec<u64> = []
+    for i in 0..next.len() {
+        let owner = next[i]
+        if owner == 0 || seen[i] { continue }
+        queue.clear()
+        queue.push(i)
+        seen[i] = true
+        let head = 0u64
+        let carved = false
+        while head < queue.len() {
+            let at = queue[head]
+            head += 1
+            for v in [at + 1, at - 1, at + c.stride, at - c.stride] {
+                if next[v] == owner && !seen[v] {
+                    seen[v] = true
+                    queue.push(v)
+                } else if next[v] != owner && c.owners[v] == c.owners[at] { carved = true }
+            }
+        }
+        if !carved || queue.len() >= 25 { continue }
+        for v in queue { next[v] = 0 }
+    }
+}
+
+// Fit the layers to the thread rule before routing. This changes thread and
+// density for whole areas and can clear cloth. It never adds cloth.
+fn budget_layers(rule: BudgetRule, mut cloth: AutoCloth, mut layers: Vec<AutoLayer>, design: Design, mut warnings: Vec<str>) {
+    if !(rule is .From { .. }) { path_palette(mut layers, design, mut warnings) }
+    if rule is .Free { return }
+    let index = Map.new<u32, u64>()
+    let colors: Vec<BudgetColor> = []
+    for layer in layers {
+        let rgb = layer.thread
+        if index.lookup(rgb) is .Some(i) {
+            colors[i].size += layer.band.samples.count
+        } else {
+            index.insert(rgb, colors.len())
+            colors.push(BudgetColor { rgb, size: layer.band.samples.count })
+        }
+    }
+    let darkest = budget_darkest(colors)
+    let threads = if rule is .From { allowed, limit } {
+        // Bound subset search, but match every original layer to the chosen threads.
+        if colors.len() > MAX_THREADS { colors.sort_by { a, b => b.size.cmp(a.size) } }
+        budget_pick(allowed, limit, colors[0..std.num.min(colors.len(), MAX_THREADS)])
+    } else {
+        let .AtMost(limit) = rule else { return }
+        if colors.len() <= limit { return }
+        let available = [color.rgb for color in colors]
+        budget_pick(available, limit, colors)
+    }
+    let mono = threads.len() == 1
+    if mono && auto_light(threads[0]) > 2000 {
+        warnings.push("the selected thread may not show on light fabric")
+    }
+    let materials: Vec<BudgetMaterial> = []
+    let sewn = false
+    for layer in layers {
+        let best = budget_fit(layer.thread, threads[0])
+        if mono {
+            best.density = budget_tone(layer.thread, darkest)
+        } else {
+            for i in 1..threads.len() {
+                let fit = budget_fit(layer.thread, threads[i])
+                if fit.cost < best.cost { best = fit }
+            }
+        }
+        if (layer.tonal || design.regions[layer.index].direction != .Auto) && best.density == BUDGET_BARE {
+            best.density = BUDGET_BARE - 1
+        }
+        if best.density < BUDGET_BARE { sewn = true }
+        materials.push(best)
+    }
+    // Artwork with only pale shapes is a silhouette, not a blank.
+    if !sewn {
+        for i in 0..layers.len() {
+            materials[i] = BudgetMaterial { thread: threads[nearest_rgb(layers[i].thread, threads)], density: 0, cost: 0 }
+        }
+    }
+    let c = budget_cloth(cloth, layers, design, materials, mono)
+    let depth = budget_depth(c)
+    let broad = budget_broad(c, depth)
+    budget_lines(mut c, depth, design)
+    let next = c.owners.clone()
+    for i in 0..c.owners.len() {
+        if c.owners[i] == 0 { continue }
+        let area = c.areas[c.slots[c.owners[i].to_u64()].to_u64() - 1]
+        let x = i % c.stride
+        let y = i / c.stride
+        if area.bare() && (area.thin || depth[i] > 1 || !budget_exposed(c, x, y)) { next[i] = 0 }
+        if depth[i] > 1 { continue }
+        budget_gap(c, broad, x, y, mut next)
+    }
+    budget_crumbs(c, mut next)
+    cloth.owners = move next
+    budget_relayer(cloth, c, threads, mut layers)
+}
+
+// Rebuild layers from the edited cloth. Areas keep their sewing order.
+priv fn budget_relayer(cloth: AutoCloth, c: BudgetCloth, threads: [u32], mut layers: Vec<AutoLayer>) {
+    let bands: Vec<Option<AutoBand>> = [.None for _ in 0..c.slots.len()]
+    for i in 0..cloth.owners.len() {
+        let owner = cloth.owners[i]
+        if owner == 0 { continue }
+        let p = Point { x: (i % cloth.stride).to_i64(), y: (i / cloth.stride).to_i64() }
+        let band = std.mem.replace(mut bands[owner.to_u64()], .None) ?? AutoBand { owner, first: p, min: p, max: p }
+        band.add(p, 0)
+        bands[owner.to_u64()] = .Some(move band)
+    }
+    let fills = Map.new<u64, u64>()
+    for area in c.areas {
+        if !area.bare() { fills.insert(area.index, (fills.lookup(area.index) ?? 0) + 1) }
+    }
+    let outline = budget_pick(threads, 1, [])[0]
+    layers.clear()
+    for area in c.areas {
+        let .Some(band) = std.mem.replace(mut bands[area.owner.to_u64()], .None) else { continue }
+        let tonal = (fills.lookup(area.index) ?? 0) > 1
+        let thread = if area.bare() { outline } else { area.material.thread }
+        let finish: AutoFinish = if area.bare() { .Outline }
+            else if tonal && threads.len() == 1 {
+                let light = auto_light(area.rgb).to_i64()
+                let shade = (area.owner % AUTO_SHADES).to_i64()
+                .Rows(3 + shade + 4 * light * light / (2550 * 2550))
+            } else if area.material.density == 0 && !tonal { .Automatic }
+            else { .Rows(BUDGET_PITCH[area.material.density]) }
+        layers.push(AutoLayer { band: move band, index: area.index, tonal, thread, finish })
+    }
+}

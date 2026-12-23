@@ -1,0 +1,240 @@
+namespace magnolia
+
+priv const BUDGET_CLEAR: u32 = 0xffffffff
+
+// One source pixel is 0.5 mm when `width` pixels sew at `width / 2` mm.
+priv fn budget_art(width: u64, height: u64, paint: (u64, u64) -> u32) -> Design fails { Error } {
+    let pixels: Vec<u8> = []
+    for y in 0..height {
+        for x in 0..width {
+            let rgb = paint(x, y)
+            for shift in [16u32, 8, 0] { pixels.push(((rgb >> shift) & 255).to_u8()) }
+            pixels.push(if rgb == BUDGET_CLEAR { 0 } else { 255 })
+        }
+    }
+    trace(Raster { width, height, pixels })?
+}
+
+// Sewn length inside a box, in 0.1 mm steps. The max side is exclusive.
+priv fn budget_ink(work: Plan, min: Point, max: Point) -> i64 {
+    let ink = 0i64
+    let at = Point { x: 0, y: 0 }
+    for event in work.events {
+        if event is .Jump(p) { at = p }
+        if event is .Sew(p) {
+            let steps = std.num.max((p.x - at.x).abs(), (p.y - at.y).abs())
+            for i in 0..steps {
+                let x = at.x + (p.x - at.x) * i / steps
+                let y = at.y + (p.y - at.y) * i / steps
+                if x >= min.x && x < max.x && y >= min.y && y < max.y { ink += 1 }
+            }
+            at = p
+        }
+    }
+    ink
+}
+
+priv fn budget_blocks(work: Plan) -> Vec<u32> {
+    let threads: Vec<u32> = [work.initial]
+    for event in work.events {
+        if event is .Change(rgb) { threads.push(rgb) }
+    }
+    threads
+}
+
+priv fn budget_same(a: Plan, b: Plan) -> bool {
+    if a.width != b.width || a.height != b.height || a.initial != b.initial ||
+        a.events.len() != b.events.len() || a.warnings != b.warnings { return false }
+    for i in 0..a.events.len() {
+        if a.events[i] != b.events[i] { return false }
+    }
+    true
+}
+
+test "a thread budget rejects empty, oversized and non-RGB requests" {
+    let d = budget_art(20, 20) { _, _ => 0x203040 }?
+    for limit in [0u64, 201] {
+        assert (try plan_with_budget(d, 10.0, .Limit(limit))).is_err()
+        assert (try plan_with_budget(d, 10.0, .Palette { colors: [0], limit: .Some(limit) })).is_err()
+    }
+    assert (try plan_with_budget(d, 10.0, .Palette { colors: [], limit: .None })).is_err()
+    assert (try plan_with_budget(d, 10.0, .Palette { colors: [0, 0x1000000], limit: .None })).is_err()
+    assert (try plan_with_budget(d, 10.0, .Palette { colors: Vec.filled<u32>(201, 0), limit: .None })).is_err()
+    assert (try plan_with_budget(d, 10.0, .Palette { colors: Vec.filled<u32>(200, 0), limit: .Some(200) })).is_ok()
+}
+
+test "a limit the artwork already meets leaves the automatic plan unchanged" {
+    let d = budget_art(80, 40) { x, _ => if x < 30 { 0x103060 } else if x < 50 { BUDGET_CLEAR } else { 0xd04030 } }?
+    let free = plan(d, 40.0)?
+    assert budget_blocks(free).len() == 2
+    assert budget_same(free, plan_with_budget(d, 40.0, .Automatic)?)
+    assert budget_same(free, plan_with_budget(d, 40.0, .Limit(2))?)
+    assert !budget_same(free, plan_with_budget(d, 40.0, .Limit(1))?)
+}
+
+test "repeated palette entries count once" {
+    let d = budget_art(80, 40) { x, _ => if x < 30 { 0x103060 } else { 0xd04030 } }?
+    let once = plan_with_budget(d, 40.0, .Palette { colors: [0xcc2222], limit: .None })?
+    let twice = plan_with_budget(d, 40.0, .Palette { colors: [0xcc2222, 0xcc2222], limit: .Some(2) })?
+    assert budget_same(once, twice) && budget_blocks(once) == [0xcc2222]
+    let dark = plan_with_budget(d, 40.0, .Palette { colors: [0xffffff, 0xcc2222], limit: .Some(1) })?
+    assert budget_same(once, dark)
+}
+
+test "one thread opens its rows from dark to light and leaves white bare" {
+    let grays: [u32; 5] = [0x101010, 0x606060, 0x989898, 0xc8c8c8, 0xffffff]
+    let d = budget_art(200, 40) { x, y => if x % 40 >= 36 || y < 2 || y >= 38 { BUDGET_CLEAR } else { grays[x / 40] } }?
+    let work = plan_with_budget(d, 100.0, .Limit(1))?
+    assert budget_blocks(work) == [0]
+    let last = 9223372036854775807i64
+    for i in 0i64..5 {
+        // Skip the edge runs and compare interiors of equal size.
+        let ink = budget_ink(work, Point { x: i * 200 + 20, y: 20 }, Point { x: i * 200 + 160, y: 180 })
+        assert ink < last
+        last = ink
+    }
+    assert last == 0
+    // The white panel still has an outline on fabric.
+    assert budget_ink(work, Point { x: 800, y: 0 }, Point { x: 980, y: 200 }) > 600
+}
+
+test "one thread keeps an enclosed highlight and a hole open" {
+    let d = budget_art(100, 60) { x, y =>
+        if y < 20 || y >= 40 { 0x18203c }
+        else if x >= 20 && x < 40 { 0xffffff }
+        else if x >= 60 && x < 80 { BUDGET_CLEAR }
+        else { 0x18203c }
+    }?
+    let work = plan_with_budget(d, 50.0, .Limit(1))?
+    for x in [100i64, 300] {
+        assert budget_ink(work, Point { x: x + 2, y: 102 }, Point { x: x + 98, y: 198 }) == 0
+    }
+    assert budget_ink(work, Point { x: 220, y: 100 }, Point { x: 280, y: 200 }) > 1000
+}
+
+test "touching dark shapes keep a bare seam only when their colors differ" {
+    for right in [0x501020u32, 0x102050] {
+        // Label the halves by hand. Tracing would join equal colors.
+        let d = budget_art(80, 40) { x, _ => if x < 40 { 0x102050 } else { 0x501020 } }?
+        d.regions[1].color = right
+        let work = plan_with_budget(d, 40.0, .Limit(1))?
+        assert budget_blocks(work) == [0]
+        let open = false
+        for x in 190i64..210 {
+            if budget_ink(work, Point { x, y: 20 }, Point { x: x + 4, y: 180 }) == 0 { open = true }
+        }
+        assert open == (right != 0x102050)
+    }
+}
+
+test "a fine pale line stays bare inside a dark shape but sews on open fabric" {
+    let d = budget_art(160, 40) { x, y =>
+        if y == 20 && (x >= 10 && x < 70 || x >= 90 && x < 150) { 0xf0e080 }
+        else if x < 80 && y >= 5 && y < 35 { 0x102030 }
+        else { BUDGET_CLEAR }
+    }?
+    let work = plan_with_budget(d, 80.0, .Limit(1))?
+    assert budget_ink(work, Point { x: 60, y: 100 }, Point { x: 340, y: 105 }) == 0
+    assert budget_ink(work, Point { x: 460, y: 98 }, Point { x: 740, y: 107 }) >= 250
+}
+
+test "a small accent keeps a contrasting thread under a tight limit" {
+    // Three close blues cover most of the canvas. The orange spot is 0.5%.
+    let d = budget_art(120, 60) { x, y =>
+        if x >= 10 && x < 16 && y >= 10 && y < 16 { 0xf08020 }
+        else if x < 40 { 0x204080 } else if x < 80 { 0x2858a0 } else { 0x3870c0 }
+    }?
+    let free = plan(d, 60.0)?
+    assert budget_blocks(free).len() == 4
+    let work = plan_with_budget(d, 60.0, .Limit(2))?
+    let threads = budget_blocks(work)
+    assert threads.len() == 2 && threads.contains(0xf08020)
+}
+
+test "a palette uses exact entries in one block each and skips needless ones" {
+    let palette: Vec<u32> = [0x14213d, 0xfca311, 0xffffff, 0x00ff00]
+    let d = budget_art(120, 60) { x, y =>
+        if x >= 50 && x < 60 { BUDGET_CLEAR }
+        else if x < 50 { if y < 30 { 0x182848 } else { 0x223458 } }
+        else if y < 30 { 0xf0a020 } else { 0xf8f8f8 }
+    }?
+    let work = plan_with_budget(d, 60.0, .Palette { colors: palette.clone(), limit: .None })?
+    let threads = budget_blocks(work)
+    assert threads.len() == 3 && !threads.contains(0x00ff00)
+    for i in 0..threads.len() {
+        assert palette.contains(threads[i])
+        for k in 0..i { assert threads[k] != threads[i] }
+    }
+    let two = budget_blocks(plan_with_budget(d, 60.0, .Palette { colors: palette, limit: .Some(2) })?)
+    assert two.len() == 2 && two.contains(0x14213d) && two.contains(0xfca311)
+}
+
+test "artwork with only pale shapes sews solid silhouettes" {
+    let d = budget_art(60, 60) { x, y => if x >= 10 && x < 50 && y >= 10 && y < 50 { 0xfffaf0 } else { BUDGET_CLEAR } }?
+    for budget in [ThreadBudget.Limit(1), ThreadBudget.Palette { colors: [0x14213d, 0xa02020], limit: .None }] {
+        let work = plan_with_budget(d, 30.0, budget)?
+        assert budget_ink(work, Point { x: 80, y: 80 }, Point { x: 220, y: 220 }) > 5000
+    }
+}
+
+test "a pale single thread warns about light fabric" {
+    let d = budget_art(20, 20) { x, _ => if x < 10 { 0x203040 } else { BUDGET_CLEAR } }?
+    let pale = plan_with_budget(d, 10.0, .Palette { colors: [0xffffe0], limit: .None })?
+    assert pale.warnings.len() == 1 && pale.warnings[0].contains("light fabric")
+    assert plan_with_budget(d, 10.0, .Limit(1))?.warnings.is_empty()
+}
+
+test "a generous limit does not lighten an already single-color silhouette" {
+    let d = budget_art(50, 50) { x, y => if x < 45 && y < 45 { 0xfff0e0 } else { BUDGET_CLEAR } }?
+    assert budget_same(plan(d, 25.0)?, plan_with_budget(d, 25.0, .Limit(10))?)
+}
+
+test "a tight palette uses black and white rather than a gray compromise" {
+    let d = budget_art(60, 20) { x, y =>
+        if x < 25 { 0 } else if x >= 35 { 0xffffff } else { BUDGET_CLEAR }
+    }?
+    let pair = plan_with_budget(d, 30.0, .Palette { colors: [0x808080, 0, 0xffffff], limit: .Some(2) })?
+    let blocks = budget_blocks(pair)
+    assert blocks.len() == 2 && blocks.contains(0) && blocks.contains(0xffffff)
+}
+
+test "open rows keep an edited direction" {
+    let d = budget_art(100, 40) { x, _ => if x < 45 { 0x101010 } else if x < 55 { BUDGET_CLEAR } else { 0xa0a0a0 } }?
+    let pale = select(d, 80, 20)?
+    d.regions[pale].direction = .Horizontal
+    let work = plan_with_budget(d, 50.0, .Limit(1))?
+    let at = Point { x: 0, y: 0 }
+    let rows = 0u64
+    for event in work.events {
+        if event is .Jump(p) { at = p }
+        if event is .Sew(p) {
+            if at.x > 280 && p.x > 280 && p.x < 495 && at.x < 495 {
+                assert p.y == at.y
+                rows += 1
+            }
+            at = p
+        }
+    }
+    assert rows > 20
+}
+
+test "budgeted sewing trims before every jump, never crosses bare art and encodes" {
+    let d = budget_art(120, 80) { x, y =>
+        let ring = (x.to_i64() - 40) * (x.to_i64() - 40) + (y.to_i64() - 40) * (y.to_i64() - 40)
+        if ring < 144 { BUDGET_CLEAR }
+        else if ring < 1200 { ((x + 40) * 65793).to_u32() }
+        else if x >= 85 && y >= 20 && y < 60 { if x % 12 < 6 { 0x802020 } else { 0x206040 } }
+        else { BUDGET_CLEAR }
+    }?
+    for budget in [ThreadBudget.Limit(1), ThreadBudget.Limit(3), ThreadBudget.Palette { colors: [0x14213d, 0xfca311], limit: .None }] {
+        let work = plan_with_budget(d, 60.0, budget)?
+        assert budget_same(work, plan_with_budget(d, 60.0, budget)?)
+        assert budget_ink(work, Point { x: 163, y: 163 }, Point { x: 238, y: 238 }) == 0
+        // The gap between ring and stripes has no stitch either.
+        assert budget_ink(work, Point { x: 380, y: 0 }, Point { x: 424, y: 400 }) == 0
+        for i in 1..work.events.len() {
+            if work.events[i] is .Jump(_) { assert work.events[i - 1] == .Trim }
+        }
+        assert (try pes(work)).is_ok() && (try dst(work)).is_ok()
+    }
+}
