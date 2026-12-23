@@ -76,7 +76,7 @@ pub fn validate_movements(work: Plan, max_sew_mm: f64) fails { Error } {
 }
 
 priv fn stitch_emit(mut events: Vec<Event>, event: Event) fails { Error } {
-    if events.len() >= 200000 {
+    if events.len() >= MAX_EVENTS {
         fail Error { message: "composition exceeds 200000 events; increase spacing or use fewer operations" }
     }
     events.push(event)

@@ -445,6 +445,16 @@ def samples(run, folder):
     for warning in diagnostics:
         assert "ambiguous" in warning.lower() and "600" in warning and "#345678" in warning
 
+    spots = Image.new("RGBA", (75, 75))
+    for i in range(225):
+        x, y = i % 15 * 5, i // 15 * 5
+        rgb = (i * 37 % 256, i * 73 % 256, i * 11 % 256, 255)
+        spots.paste(rgb, (x, y, x + 4, y + 4))
+    stream, preview, diagnostics = image("spots", spots, 75)
+    assert sum(e[0] == "C" for e in stream[1]) < 200
+    assert all("thread" in msg.lower() for msg in diagnostics)
+    assert components(preview != BARE).max() == 225
+
     slit = Image.new("RGBA", (1000, 500), "black")
     slit.paste((0, 0, 0, 0), (500, 0, 501, 500))
     _, _, diagnostics = image("slit", slit, 10)

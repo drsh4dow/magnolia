@@ -92,7 +92,7 @@ pub fn dst(plan: Plan) -> Dst fails { Error } {
         fail Error { message: "DST canvas must be 1 to 2000 steps on each axis" }
     }
     let count = plan.events.len()
-    if count == 0 || count > 200000 || plan.events[count - 1] != .End {
+    if count == 0 || count > MAX_EVENTS || plan.events[count - 1] != .End {
         fail Error { message: "DST requires at most 200000 events ending in End" }
     }
     let path = DstPath { records: std.bytes.Bytes.new() }

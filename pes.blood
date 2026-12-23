@@ -6,7 +6,7 @@ pub fn pes(plan: Plan) -> Vec<u8> fails { Error } {
         fail Error { message: "PES canvas must be 1..2047 tenths of a mm per axis" }
     }
     let n = plan.events.len()
-    if n == 0 || n > 200000 || plan.events[n - 1] != .End {
+    if n == 0 || n > MAX_EVENTS || plan.events[n - 1] != .End {
         fail Error { message: "PES needs at most 200000 events and a final End" }
     }
     let threads: Vec<u32> = [plan.initial]
@@ -30,7 +30,7 @@ pub fn pes(plan: Plan) -> Vec<u8> fails { Error } {
                 continue
             },
             .Change(rgb) => {
-                if threads.len() >= 200 {
+                if threads.len() >= MAX_THREADS {
                     fail Error { message: "PES supports at most 200 thread blocks" }
                 }
                 records.push_u16_be(0xfeb0)
@@ -146,20 +146,7 @@ priv fn pes_legacy_index(rgb: u32) -> u8 {
         0xb54b64, 0x132b1a, 0xc70156, 0xfe9e32, 0xa8deeb, 0x00673e, 0x4e2990, 0x2f7e20,
         0xffcccc, 0xffd911, 0x095ba6, 0xf0f970, 0xe3f35b, 0xff9900, 0xfff08d, 0xffc8c8,
     ]
-    let best: i64 = 200000
-    let index: u8 = 0
-    for i in 0..palette.len() {
-        let color = palette[i]
-        let r = (rgb >> 16).to_i64() - (color >> 16).to_i64()
-        let g = ((rgb >> 8) & 255).to_i64() - ((color >> 8) & 255).to_i64()
-        let b = (rgb & 255).to_i64() - (color & 255).to_i64()
-        let distance = r * r + g * g + b * b
-        if distance < best {
-            best = distance
-            index = (i + 1).to_u8()
-        }
-    }
-    index
+    (nearest_rgb(rgb, palette) + 1).to_u8()
 }
 
 test "PES rejects an orphan trim, out-of-canvas sew, invalid RGB and missing End" {
