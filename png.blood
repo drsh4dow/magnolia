@@ -1,5 +1,7 @@
 namespace magnolia
 
+const PNG_MAX_BYTES: u64 = 67108864
+
 @derive(Copy, Eq)
 priv enum PngColor { Gray, RGB, Indexed, GrayAlpha, RGBA }
 
@@ -272,7 +274,7 @@ priv fn png_row(
 
 /// Decode the stored PNG samples into straight-alpha RGBA8 without color correction.
 pub fn decode_png(data: [u8], limits: DecodeLimits) -> Raster fails { Error } {
-    if data.len() > 67108864 { fail Error { message: "PNG input exceeds 64 MiB" } }
+    if data.len() > PNG_MAX_BYTES { fail Error { message: "PNG input exceeds 64 MiB" } }
     if data.len() < 8 { fail Error { message: "Truncated PNG signature" } }
     if std.bytes.load_u64_be(data, 0) != 0x89504e470d0a1a0a {
         fail Error { message: "Invalid PNG signature" }

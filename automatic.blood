@@ -1,0 +1,578 @@
+namespace magnolia
+
+// Map source pixel edges once, using the same scale on both axes. The inverse
+// gives the source pixel covering each open 0.1 mm interval between edges.
+priv struct AutoAxis { edges: Vec<i64>, source: Vec<u64> }
+
+priv fn auto_axis(count: u64, width: u64, mm: f64) -> AutoAxis {
+    let edges: Vec<i64> = [0]
+    let source: Vec<u64> = []
+    for i in 0..count {
+        let end = ((i + 1).to_f64() * (mm * 10.0) / width.to_f64() + 0.5).to_i64()
+        edges.push(end)
+        while source.len() < end.to_u64() { source.push(i) }
+    }
+    AutoAxis { edges, source }
+}
+
+// Report one example per axis, not one warning per scan line of a slit.
+priv fn auto_gaps(d: Design, axis: AutoAxis, columns: bool, mm: f64, mut warnings: Vec<str>) {
+    let count = axis.edges.len() - 1
+    if axis.source.len() >= count { return }
+    let lines = if columns { d.height } else { d.width }
+    let step = if columns { 1u64 } else { d.width }
+    for line in 0..lines {
+        let base = if columns { line * d.width } else { line }
+        let start = 0u64
+        for i in 0..count {
+            if d.labels[base + i * step] == 0 { continue }
+            if start > 0 && start < i && axis.edges[start] == axis.edges[i] {
+                let unit = if columns { "column" } else { "row" }
+                let size = if mm == mm.to_i64().to_f64() { "${mm.to_i64()}" } else { "$mm" }
+                warnings.push("collapsed gap at source $unit $start at width $size mm; try a larger width")
+                return
+            }
+            start = i + 1
+        }
+    }
+}
+
+// Zero is bare. Divide by AUTO_SHADES for the region, take the remainder
+// for its tone. At exposed edges, inset the needle by the thread radius.
+priv const AUTO_SHADES: u32 = 6
+
+priv struct AutoCloth { stride: u64, owners: Vec<u32> }
+
+priv fn AutoCloth.at(c: AutoCloth, p: Point) -> u32 {
+    if p.x < 0 || p.y < 0 || p.x.to_u64() >= c.stride || (p.y.to_u64() + 1) * c.stride > c.owners.len() { return 0 }
+    c.owners[p.y.to_u64() * c.stride + p.x.to_u64()]
+}
+
+priv struct AutoBand {
+    owner: u32
+    first: Point
+    min: Point
+    max: Point
+    count: u64 = 0
+    red: u64 = 0
+    green: u64 = 0
+    blue: u64 = 0
+}
+
+priv fn AutoBand.add(mut b: AutoBand, p: Point, color: u32) {
+    b.min.x = std.num.min(b.min.x, p.x)
+    b.max.x = std.num.max(b.max.x, p.x)
+    b.max.y = p.y
+    b.count = b.count + 1
+    b.red = b.red + (color / 65536).to_u64()
+    b.green = b.green + (color / 256 % 256).to_u64()
+    b.blue = b.blue + (color % 256).to_u64()
+}
+
+priv fn AutoBand.color(b: AutoBand) -> u32 {
+    let half = b.count / 2
+    let r = (b.red + half) / b.count
+    let g = (b.green + half) / b.count
+    let v = (b.blue + half) / b.count
+    (r * 65536 + g * 256 + v).to_u32()
+}
+
+priv struct AutoPatch {
+    index: u64
+    low: u32 = 2550
+    high: u32 = 0
+    bands: Vec<AutoBand>
+}
+
+priv fn auto_light(color: u32) -> u32 {
+    // Approximate luma keeps red-to-green ramps distinct even at equal RGB sums.
+    3 * (color / 65536) + 6 * (color / 256 % 256) + color % 256
+}
+
+priv fn auto_cloth(d: Design, xs: AutoAxis, ys: AutoAxis, mut patches: Vec<AutoPatch>) -> AutoCloth fails { Error } {
+    for i in 0..d.labels.len() {
+        let id = d.labels[i].to_u64()
+        if id == 0 { continue }
+        if id > patches.len() || d.samples[i] > 16777215 {
+            fail Error { message: "invalid region or RGB sample at source pixel $i" }
+        }
+        let light = auto_light(d.samples[i])
+        patches[id - 1].low = std.num.min(patches[id - 1].low, light)
+        patches[id - 1].high = std.num.max(patches[id - 1].high, light)
+    }
+    let stride = xs.source.len() + 1
+    let owners = Vec.filled<u32>(stride * (ys.source.len() + 1), 0)
+    for y in 1..ys.source.len() {
+        let above = ys.source[y - 1] * d.width
+        let below = ys.source[y] * d.width
+        for x in 1..xs.source.len() {
+            let left = xs.source[x - 1]
+            let right = xs.source[x]
+            let id = d.labels[below + right]
+            if id == 0 || d.labels[below + left] != id || d.labels[above + right] != id || d.labels[above + left] != id { continue }
+            let k = id.to_u64() - 1
+            let color = d.samples[below + right]
+            let spread = patches[k].high - patches[k].low
+            let shade = (auto_light(color) - patches[k].low) * AUTO_SHADES / (spread + 1)
+            let p = Point { x: x.to_i64(), y: y.to_i64() }
+            let owner = id * AUTO_SHADES + shade
+            owners[y * stride + x] = owner
+            while patches[k].bands.len() <= shade.to_u64() {
+                patches[k].bands.push(AutoBand { owner: 0, first: p, min: p, max: p })
+            }
+            if patches[k].bands[shade.to_u64()].count == 0 {
+                patches[k].bands[shade.to_u64()] = AutoBand { owner, first: p, min: p, max: p }
+            }
+            patches[k].bands[shade.to_u64()].add(p, color)
+        }
+    }
+    AutoCloth { stride, owners }
+}
+
+// A connector or a satin diagonal needs more than two good endpoints.
+// Require its entire rounded bounding rectangle to be inside one region.
+priv fn AutoCloth.covers(c: AutoCloth, owner: u32, a: Point, b: Point) -> bool {
+    for y in std.num.min(a.y, b.y)..=std.num.max(a.y, b.y) {
+        for x in std.num.min(a.x, b.x)..=std.num.max(a.x, b.x) {
+            if c.at(Point { x, y }) / AUTO_SHADES != owner / AUTO_SHADES { return false }
+        }
+    }
+    true
+}
+
+priv struct AutoNeedle {
+    plan: Plan
+    blocks: u64 = 0
+    thread: u32 = 0
+    at: Point
+}
+
+priv fn AutoNeedle.emit(mut n: AutoNeedle, event: Event) fails { Error } {
+    if n.plan.events.len() >= 200000 {
+        fail Error { message: "automatic plan exceeds 200000 events; simplify the artwork or reduce its width" }
+    }
+    n.plan.events.push(event)
+}
+
+// Only start a block when there is actual sewing to follow it.
+priv fn AutoNeedle.start(mut n: AutoNeedle, p: Point, thread: u32) fails { Error } {
+    if n.blocks == 0 {
+        n.plan.initial = thread
+        n.blocks = 1
+        n.emit(.Jump(p))?
+    } else {
+        if n.at != p {
+            n.emit(.Trim)?
+            n.emit(.Jump(p))?
+        }
+        if thread != n.thread {
+            if n.blocks >= 200 { fail Error { message: "more than 200 thread blocks; reduce artwork colors or detail" } }
+            n.emit(.Change(thread))?
+            n.blocks = n.blocks + 1
+        }
+    }
+    n.thread = thread
+    n.at = p
+}
+
+// Only axial runs are subdivided. Satin crossings are single penetrations.
+priv fn AutoNeedle.sew(mut n: AutoNeedle, p: Point) fails { Error } {
+    let dx = p.x - n.at.x
+    let dy = p.y - n.at.y
+    if dx * dx + dy * dy > 10000 { fail Error { message: "automatic sew exceeds 10 mm" } }
+    n.emit(.Sew(p))?
+    n.at = p
+}
+
+priv fn AutoNeedle.run(mut n: AutoNeedle, p: Point) fails { Error } {
+    let start = n.at
+    let dx = p.x - start.x
+    let dy = p.y - start.y
+    let count = (dx.abs() + dy.abs() + 29) / 30
+    for i in 1..=count {
+        let x = (start.x * count + i * dx + count / 2) / count
+        let y = (start.y * count + i * dy + count / 2) / count
+        n.sew(Point { x, y })?
+    }
+}
+
+priv fn auto_step(p: Point, heading: u64) -> Point {
+    if heading == 0 { return Point { x: p.x + 1, y: p.y } }
+    if heading == 1 { return Point { x: p.x, y: p.y + 1 } }
+    if heading == 2 { return Point { x: p.x - 1, y: p.y } }
+    Point { x: p.x, y: p.y - 1 }
+}
+
+// Long, straight sides can take a full tenth of pull compensation. For each
+// unit of a coalesced side, verify the inside shoulder and leave at least
+// 0.3 mm of clearance to any other stroke before sewing on the boundary.
+priv fn auto_clear_side(c: AutoCloth, owner: u32, a: Point, b: Point) -> bool {
+    let length = (a.x - b.x).abs() + (a.y - b.y).abs()
+    if length < 10 || (a.x != b.x && a.y != b.y) { return false }
+    let dx = (b.x - a.x) / length
+    let dy = (b.y - a.y) / length
+    for step in 1..length {
+        let x = a.x + step * dx
+        let y = a.y + step * dy
+        if c.at(Point { x: x - dy, y: y + dx }) != owner { return false }
+        for k in 1i64..=3 {
+            if c.at(Point { x: x + k * dy, y: y - k * dx }) != 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn auto_rails(d: Design, r: Region, xs: AutoAxis, ys: AutoAxis, c: AutoCloth, owner: u32) -> Vec<Vec<Point>> {
+    let loops: Vec<Vec<Point>> = []
+    for boundary in r.boundaries {
+        let points: Vec<Point> = []
+        if boundary.edges.is_empty() { return [] }
+        for i in 0..=boundary.edges.len() {
+            let ref = boundary.edges[i % boundary.edges.len()]
+            if ref == 0 || ref.unsigned_abs() > d.edges.len() { return [] }
+            let edge = d.edges[ref.unsigned_abs() - 1]
+            let from = if ref > 0 { edge.a } else { edge.b }
+            if from.x >= xs.edges.len() || from.y >= ys.edges.len() { return [] }
+            let p = Point { x: xs.edges[from.x], y: ys.edges[from.y] }
+            let size = points.len()
+            if size > 0 && p == points[size - 1] { continue }
+            if size >= 2 && ((points[size - 2].x == p.x && points[size - 1].x == p.x) ||
+                (points[size - 2].y == p.y && points[size - 1].y == p.y)) {
+                points[size - 1] = p
+            } else { points.push(p) }
+        }
+        if points.len() < 5 { return [] }
+        for i in 1..points.len() {
+            if !auto_clear_side(c, owner, points[i - 1], points[i]) { return [] }
+        }
+        loops.push(move points)
+    }
+    loops
+}
+
+// Keep the outside on the left. Every edge walked here joins adjacent
+// interior points. Merge collinear steps without cutting across corners.
+priv fn auto_outline(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, thread: u32) fails { Error } {
+    let p = b.first
+    let heading = 0u64
+    n.start(p, thread)?
+    for i in 0..=4 * b.count {
+        let next = (heading + 3) % 4
+        let turns = 0u64
+        while turns < 4 && c.at(auto_step(p, next)) != b.owner {
+            next = (next + 1) % 4
+            turns = turns + 1
+        }
+        if turns == 4 {
+            n.sew(p)?
+            return
+        }
+        if heading != next { n.run(p)? }
+        heading = next
+        p = auto_step(p, heading)
+        if p == b.first {
+            n.run(p)?
+            return
+        }
+    }
+    fail Error { message: "cannot close a rounded outline; try a larger width" }
+}
+
+@derive(Copy)
+priv struct AutoSpan { row: i64, left: i64, right: i64, track: u64 }
+
+priv fn auto_point(vertical: bool, row: i64, x: i64) -> Point {
+    if vertical { Point { x: row, y: x } } else { Point { x, y: row } }
+}
+
+// Follow each uninterrupted strip on its own. Alternating whole scan lines
+// would move the needle across a hole twice on every pass.
+priv fn auto_tracks(c: AutoCloth, b: AutoBand, vertical: bool, pitch: i64) -> Vec<Vec<AutoSpan>> fails { Error } {
+    let tracks: Vec<Vec<AutoSpan>> = []
+    let previous: Vec<AutoSpan> = []
+    let current: Vec<AutoSpan> = []
+    let first = if vertical { b.min.y } else { b.min.x }
+    let last = if vertical { b.max.y } else { b.max.x }
+    let row = if vertical { b.min.x } else { b.min.y }
+    let end = if vertical { b.max.x } else { b.max.y }
+    let total = 0u64
+    while row <= end {
+        let i = 0u64
+        let x = first
+        while x <= last {
+            if c.at(auto_point(vertical, row, x)) != b.owner { x = x + 1; continue }
+            let left = x
+            while x < last && c.at(auto_point(vertical, row, x + 1)) == b.owner { x = x + 1 }
+            while i < previous.len() && previous[i].right < left { i = i + 1 }
+            let track = tracks.len()
+            if i < previous.len() && previous[i].left <= x {
+                track = previous[i].track
+                i = i + 1
+            } else { tracks.push([]) }
+            let span = AutoSpan { row, left, right: x, track }
+            tracks[track].push(span)
+            current.push(span)
+            total = total + 1
+            if total > 200000 { fail Error { message: "too many disconnected stitch spans; simplify the artwork" } }
+            x = x + 1
+        }
+        std.mem.swap(mut previous, mut current)
+        current.clear()
+        row = row + pitch
+    }
+    tracks
+}
+
+// Overlap neighboring tones by one step, never across a region boundary.
+priv fn auto_tip(c: AutoCloth, b: AutoBand, p: Point, vertical: bool, right: bool) -> Point {
+    let heading = if vertical { 1u64 } else { 0u64 }
+    if !right { heading = heading + 2 }
+    let tip = auto_step(p, heading)
+    if c.at(tip) / AUTO_SHADES == b.owner / AUTO_SHADES { tip } else { p }
+}
+
+// Round a stair step along one of its two elbows rather than cutting the
+// thread at every pixel of a curve. Never route through a missing corner.
+priv fn auto_join(mut n: AutoNeedle, c: AutoCloth, owner: u32, p: Point) -> bool fails { Error } {
+    let a = n.at
+    if (p.x - a.x).abs() + (p.y - a.y).abs() > 60 { return false }
+    let elbows = [Point { x: a.x, y: p.y }, Point { x: p.x, y: a.y }]
+    for corner in elbows {
+        if c.covers(owner, a, corner) && c.covers(owner, corner, p) {
+            n.run(corner)?
+            n.run(p)?
+            return true
+        }
+    }
+    false
+}
+
+priv fn auto_track(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, spans: [AutoSpan], vertical: bool, satin: bool, thread: u32) fails { Error } {
+    for i in 0..spans.len() {
+        let right = i % 2 == 0
+        let span = spans[i]
+        let start = auto_point(vertical, span.row, if right { span.left } else { span.right })
+        let end = auto_point(vertical, span.row, if right { span.right } else { span.left })
+        let a = auto_tip(c, b, start, vertical, !right)
+        let z = auto_tip(c, b, end, vertical, right)
+        let zigzag = satin && span.right - span.left <= 45
+        if i != 0 && zigzag && (z.x - n.at.x).abs() + (z.y - n.at.y).abs() <= 60 && c.covers(b.owner, n.at, z) {
+            n.sew(z)?
+            continue
+        }
+        if i == 0 || !auto_join(mut n, c, b.owner, a)? { n.start(a, thread)? }
+        if zigzag || a == z { n.sew(z)? } else { n.run(z)? }
+    }
+}
+
+priv fn auto_band(mut n: AutoNeedle, c: AutoCloth, b: AutoBand, r: Region, tonal: bool, rails: [Vec<Point>]) fails { Error } {
+    let width = b.max.x - b.min.x + 2
+    let height = b.max.y - b.min.y + 2
+    let thread = if tonal { b.color() } else { r.color }
+    let vertical = match r.direction {
+        .Auto => width > height,
+        .Horizontal => false,
+        .Vertical => true,
+    }
+    let automatic = !tonal && r.direction == .Auto
+    let thin = std.num.min(width, height) <= 5
+    if automatic {
+        if rails.len() == 0 { auto_outline(mut n, c, b, thread)? }
+        for rail in rails {
+            n.start(rail[0], thread)?
+            for p in rail { n.run(p)? }
+        }
+        if thin { return }
+    }
+    // Open the row pitch from 0.2 to 0.4 mm as the thread lightens.
+    let pitch = if tonal { 2 + (b.owner % AUTO_SHADES).to_i64() / 2 } else { 3i64 }
+    let tracks = auto_tracks(c, b, vertical, pitch)?
+    for track in tracks { auto_track(mut n, c, b, track, vertical, automatic, thread)? }
+}
+
+/// Choose stitches afresh on a physical grid. The design and its direction
+/// edits remain in source coordinates and can be reused at another width.
+pub fn plan(design: Design, width_mm: f64) -> Plan fails { Error } {
+    if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > 200.0 {
+        fail Error { message: "width must be finite, positive, and at most 200 mm" }
+    }
+    let limits = DecodeLimits {}
+    if design.width == 0 || design.height == 0 || design.width > limits.axis || design.height > limits.axis ||
+        design.width * design.height > limits.pixels || design.labels.len() != design.width * design.height ||
+        design.samples.len() != design.labels.len() || design.regions.len() > design.labels.len() {
+        fail Error { message: "invalid design dimensions, labels or samples" }
+    }
+    let height_mm = width_mm * design.height.to_f64() / design.width.to_f64()
+    if height_mm > 200.0 || height_mm < 0.05 || width_mm < 0.05 {
+        fail Error { message: "rounded design dimensions must fit 0.1 to 200 mm on both axes" }
+    }
+    let xs = auto_axis(design.width, design.width, width_mm)
+    let ys = auto_axis(design.height, design.width, width_mm)
+    let warnings = design.warnings.clone()
+    auto_gaps(design, xs, true, width_mm, mut warnings)
+    auto_gaps(design, ys, false, width_mm, mut warnings)
+    let width = xs.source.len().to_i64()
+    let height = ys.source.len().to_i64()
+    let n = AutoNeedle {
+        at: Point { x: 0, y: 0 },
+        plan: Plan { width, height, initial: 0, events: [], warnings },
+    }
+    let patches = [AutoPatch { index: i, bands: [] } for i in 0..design.regions.len()]
+    let cloth = auto_cloth(design, xs, ys, mut patches)?
+    // Large grounds first; small details and highlights cover their edges.
+    patches.sort_by { a, b => design.regions[b.index].area.cmp(design.regions[a.index].area) }
+    let lost = 0u64
+    let work = 0i64
+    for patch in patches {
+        let r = design.regions[patch.index]
+        if patch.bands.is_empty() { lost = lost + 1; continue }
+        if r.color > 16777215 { fail Error { message: "invalid RGB color on region ${patch.index}" } }
+        let tonal = patch.high != patch.low
+        let rails = if tonal || r.direction != .Auto { Vec.new<Vec<Point>>() } else {
+            auto_rails(design, r, xs, ys, cloth, patch.bands[0].owner)
+        }
+        for b in patch.bands {
+            if b.count == 0 { continue }
+            work = work + (b.max.x - b.min.x + 1) * (b.max.y - b.min.y + 1)
+            if work > 64000000 { fail Error { message: "too many overlapping detail bounds; simplify the artwork" } }
+            auto_band(mut n, cloth, b, r, tonal, rails)?
+        }
+    }
+    if n.blocks == 0 { fail Error { message: "no sewable detail at width $width_mm mm; try a larger width or check the foreground" } }
+    if lost != 0 { n.plan.warnings.push("$lost regions too small to sew at width $width_mm mm; try a larger width") }
+    n.emit(.End)?
+    n.plan
+}
+
+priv fn auto_sample(width: u64, height: u64) -> Design {
+    let area = width * height
+    let shape = Region { min: Corner { x: 0, y: 0 }, max: Corner { x: width, y: height }, area, color: 0, boundaries: [] }
+    Design {
+        width, height, labels: Vec.filled<u32>(area, 1), samples: Vec.filled<u32>(area, 0),
+        regions: [shape], edges: [], warnings: [],
+    }
+}
+
+test "automatic direction edits persist as the physical row count changes" {
+    let d = auto_sample(12, 10)
+    d.regions[0].direction = .Horizontal
+    let smaller = 0u64
+    for width in [40.0f64, 80.0] {
+        let result = plan(d, width)?
+        let x = result.width / 2
+        let p = Point { x: 0, y: 0 }
+        let rows = 0u64
+        for e in result.events {
+            if e is .Jump(q) { p = q }
+            if e is .Sew(q) {
+                if q.x > 2 && q.x < result.width - 2 { assert q.y == p.y }
+                if (q.x < x) != (p.x < x) { rows = rows + 1 }
+                p = q
+            }
+        }
+        assert rows > smaller
+        smaller = rows
+    }
+    d.regions[0].direction = .Vertical
+    let vertical = plan(d, 40.0)?
+    let .Jump(a) = vertical.events[0] else { assert false; return }
+    let .Sew(b) = vertical.events[1] else { assert false; return }
+    assert a.x == b.x && a.y != b.y
+}
+
+test "automatic underlay closes the ring, satin crosses the bar, travel stitches neither gap nor hole" {
+    let d = auto_sample(20, 10)
+    d.regions.push(Region { min: Corner { x: 8, y: 2 }, max: Corner { x: 9, y: 8 }, area: 6, color: 0, boundaries: [] })
+    for y in 0..10 {
+        for x in 0..20 {
+            let hole = x >= 2 && x < 6 && y >= 3 && y < 7
+            let row = y >= 2 && y < 8
+            d.labels[y * 20 + x] = if row && x >= 1 && x < 7 && !hole { 1u32 } else if row && x == 8 { 2u32 } else { 0u32 }
+        }
+    }
+    for mm in [30.0f64, 60.0] {
+        let result = plan(d, mm)?
+        assert result.width == (mm * 10.0).to_i64() && result.height == result.width / 2
+        let unit = result.width / 20
+        let .Jump(start) = result.events[0] else { assert false; return }
+        let p = start
+        let closed = false
+        let crossings = 0u64
+        for i in 1..result.events.len() {
+            let e = result.events[i]
+            if e is .Jump(q) {
+                assert result.events[i - 1] == .Trim
+                assert closed
+                p = q
+            }
+            if e is .Sew(q) {
+                let l = std.num.min(p.x, q.x)
+                let r = std.num.max(p.x, q.x)
+                assert r <= 7 * unit || l >= 8 * unit
+                assert r <= 2 * unit || l >= 6 * unit || std.num.max(p.y, q.y) <= 3 * unit || std.num.min(p.y, q.y) >= 7 * unit
+                if q == start { closed = true }
+                if l >= 8 * unit && r - l >= unit - 2 && p.y != q.y { crossings = crossings + 1 }
+                p = q
+            }
+        }
+        assert closed && crossings > 1 && result.events[result.events.len() - 1] == .End
+    }
+}
+
+test "automatic planning diagnoses a collapsed gap only at the affected width" {
+    let d = auto_sample(1000, 50)
+    d.warnings.push("source warning")
+    for y in 0..50 { d.labels[y * 1000 + 500] = 0 }
+    let small = plan(d, 10.0)?
+    assert small.warnings[0] == "source warning"
+    assert small.warnings[1].contains("collapsed gap") && small.warnings[1].contains("column 500")
+    assert small.warnings[1].contains("10 mm")
+    for y in 0..50 {
+        for x in 490..510 { d.labels[y * 1000 + x] = 0 }
+    }
+    let wide = plan(d, 50.0)?
+    assert wide.warnings.len() == 1
+    for w in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN, 201.0] { assert (try plan(d, w)).is_err() }
+}
+
+test "automatic shading uses multiple ordered threads in one editable region" {
+    let d = auto_sample(24, 12)
+    for i in 0..d.samples.len() { d.samples[i] = (i % 24).to_u32() * 10 * 65793 }
+    let result = plan(d, 24.0)?
+    let color = result.initial
+    let changes = 0u64
+    for e in result.events {
+        if e is .Change(rgb) {
+            assert rgb > color
+            color = rgb
+            changes = changes + 1
+        }
+    }
+    assert changes >= 2
+}
+
+test "automatic straight underlay follows signed edges and splits long runs" {
+    let d = auto_sample(1, 1)
+    let a = Corner { x: 0, y: 0 }
+    let b = Corner { x: 1, y: 0 }
+    let c = Corner { x: 1, y: 1 }
+    let e = Corner { x: 0, y: 1 }
+    d.edges = [Edge { a, b }, Edge { a: b, b: c }, Edge { a: e, b: c }, Edge { a, b: e }]
+    d.regions[0].boundaries.push(Boundary { edges: [1, 2, -3, -4], hole: false })
+    let result = plan(d, 20.0)?
+    let p = Point { x: 0, y: 0 }
+    assert result.events[0] == .Jump(p)
+    let closed = false
+    for event in result.events {
+        if event is .Jump(q) { p = q }
+        if event is .Sew(q) {
+            let dx = q.x - p.x
+            let dy = q.y - p.y
+            assert dx * dx + dy * dy <= 10000
+            if !closed { assert q.x == 0 || q.x == 200 || q.y == 0 || q.y == 200 }
+            if q.x == 0 && q.y == 0 { closed = true }
+            p = q
+        }
+    }
+    assert closed
+}

@@ -1,13 +1,117 @@
 namespace magnolia
 
-pub fn greet() -> str {
-    "hello from magnolia\n"
+@derive(Copy, Eq)
+enum CliFormat { Pes, Dst }
+
+struct CliJob {
+    input: str
+    width_mm: f64
+    output: str
+    format: CliFormat
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+fn cli_job(args: [str]) -> CliJob fails { Error } {
+    if args.len != 6 || args[0] != "digitize" || args[1].is_empty() || args[2] != "--width" || args[4] != "-o" {
+        fail Error { message: "usage: magnolia digitize input.png --width 60mm -o output.pes (or output.dst)" }
+    }
+    let width = args[3]
+    if !width.ends_with("mm") {
+        fail Error { message: "expected width in millimeters, e.g. 60mm" }
+    }
+    let mm = std.num.parse_f64(width[0..width.len() - 2]) ?? 0.0
+    if !mm.is_finite() || mm <= 0.0 || mm > 200.0 {
+        fail Error { message: "invalid width '$width': use a positive finite width up to 200mm" }
+    }
+    let ext = std.text.ascii_lower_str(std.path.extension(args[5]) ?? "")
+    let format: CliFormat = match ext {
+        "pes" => .Pes,
+        "dst" => .Dst,
+        _ => fail Error { message: "unsupported output extension for '${args[5]}': use .pes or .dst" },
+    }
+    CliJob { input: args[1].clone(), width_mm: mm, output: args[5].clone(), format }
 }
 
-test "greets" {
-    assert greet() == "hello from magnolia\n"
+// Atomic replacement checks the parent directory's permissions, not the file's.
+fn cli_destination(path: str, source: std.sys.Stat) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let target = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    if target.kind != .File {
+        fail Error { message: "cannot write '$path': expected a regular file" }
+    }
+    if target.file_id().is_some() && target.file_id() == source.file_id() {
+        fail Error { message: "cannot write '$path': would overwrite the input PNG" }
+    }
+    let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+    std.sys.Fs.close(move fd)?
+}
+
+fn cli_digitize(job: CliJob) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let source = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(job.input))?
+    if source.kind != .File {
+        fail Error { message: "cannot read '${job.input}': expected a regular PNG file" }
+    }
+    if source.len > PNG_MAX_BYTES {
+        fail Error { message: "PNG input exceeds 64 MiB" }
+    }
+    let data = std.sys.Fs.read_regular_bounded(job.input, PNG_MAX_BYTES)?
+    let raster = decode_png(data, DecodeLimits {})?
+    let design = trace(raster)?
+    let stitches = plan(design, job.width_mm)?
+    for warning in stitches.warnings { std.sys.Stdio.eprintln("warning: $warning") }
+
+    cli_destination(job.output, source)?
+    match job.format {
+        .Pes => std.sys.Fs.write(job.output, pes(stitches)?)?,
+        .Dst => {
+            let pair = dst(stitches)?
+            let threads = "${job.output}.threads.txt"
+            cli_destination(threads, source)?
+            // Never publish a new DST if its thread list failed.
+            std.sys.write_text(threads, pair.threads)?
+            std.sys.Fs.write(job.output, pair.bytes)?
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let job = cli_job(std.os.args())?
+        cli_digitize(job)?
+        0
+    } catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln("magnolia: $message")
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("magnolia: '$path': ${kind.message()}")
+            1
+        },
+    }
+}
+
+test "digitize accepts a decimal canvas width and selects the final extension" {
+    let args: Vec<str> = ["digitize", "input image.png", "--width", "60.25mm", "-o", "sample.pes.DST"]
+    let job = cli_job(args)?
+    assert job.input == "input image.png"
+    assert job.width_mm == 60.25
+    assert job.output == "sample.pes.DST"
+    assert job.format == .Dst
+}
+
+test "digitize rejects malformed and out-of-range widths" {
+    let widths: Vec<str> = ["60", "mm", "0mm", "-1mm", "NaNmm", "infmm", "1e500mm", "201mm", "60mmmm"]
+    for width in widths {
+        let args: Vec<str> = ["digitize", "in.png", "--width", width.clone(), "-o", "out.pes"]
+        assert (try cli_job(args)).is_err()
+    }
+}
+
+test "digitize rejects missing arguments and unsupported extensions" {
+    let empty: Vec<str> = []
+    assert (try cli_job(empty)).is_err()
+    let args: Vec<str> = ["digitize", "in.png", "--width", "60mm", "-o", "out.pes.txt"]
+    assert (try cli_job(args)).is_err()
 }
